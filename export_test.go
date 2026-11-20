@@ -1038,12 +1038,14 @@ func TestCreateExportFileAcceptsLinkeditPastEndOfCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exported, _, err := f.createExportFile(segMap, fileHeader, loadData)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(exported[testPage:2*testPage], data[testPage:]) {
-		t.Fatal("the part of __LINKEDIT that exists was not copied")
+	for _, linkeditInPlace := range []bool{false, true} {
+		exported, _, err := f.createExportFile(segMap, fileHeader, loadData, linkeditInPlace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(exported[testPage:2*testPage], data[testPage:]) {
+			t.Fatal("the part of __LINKEDIT that exists was not copied")
+		}
 	}
 }
 
@@ -1063,7 +1065,7 @@ func TestCreateExportFileRejectsMissingLinkedit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = f.createExportFile(segMap, fileHeader, loadData)
+	_, _, err = f.createExportFile(segMap, fileHeader, loadData, false)
 	requireErrorContains(t, err, "__LINKEDIT")
 }
 
