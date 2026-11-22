@@ -21,6 +21,7 @@ import (
 	"github.com/blacktop/go-dwarf"
 	"github.com/blacktop/go-macho/internal/obscuretestdata"
 	cstypes "github.com/blacktop/go-macho/pkg/codesign/types"
+	"github.com/blacktop/go-macho/pkg/trie"
 	"github.com/blacktop/go-macho/types"
 )
 
@@ -1952,5 +1953,28 @@ func BenchmarkGetCFStrings(b *testing.B) {
 		if _, err := f.GetCFStrings(); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestFindAddressSymbols(t *testing.T) {
+	f := &File{
+		FileTOC: FileTOC{Loads: loads{&DyldExportsTrie{LinkEditData{LinkEditDataCmd: types.LinkEditDataCmd{Size: 1}}}}},
+		Symtab:  &Symtab{Syms: []Symbol{{Name: "a", Value: 1}, {Name: "b", Value: 2}, {Name: "c", Value: 1}}},
+		exp:     []trie.TrieExport{{Name: "export", Address: 1}},
+	}
+	if _, err := f.FindAddressSymbols(1); err != nil {
+		t.Fatal(err)
+	}
+
+	// ipsw demangles symbol names in place
+	f.Symtab.Syms[0].Name = "demangled"
+
+	got, err := f.FindAddressSymbols(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Symbol{{Name: "demangled", Value: 1}, {Name: "c", Value: 1}, {Name: "export", Value: 1}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("FindAddressSymbols(1) = %v, want %v", got, want)
 	}
 }
