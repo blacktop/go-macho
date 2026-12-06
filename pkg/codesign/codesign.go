@@ -517,7 +517,7 @@ func Sign(r io.Reader, config *Config) ([]byte, error) {
 			return nil, fmt.Errorf("failed to hash entitlements plist blob: %v", err)
 		}
 		if prev := previousSlotHash(config.SpecialSlots, types.CSSLOT_ENTITLEMENTS); prev != nil && !bytes.Equal(prev, config.SlotHashes.Entitlements) {
-			return nil, fmt.Errorf("previous and calulated entitlements plist hashes do not match")
+			return nil, fmt.Errorf("previous and calculated entitlements plist hashes do not match")
 		}
 		if len(config.EntitlementsDER) == 0 && previousSlotHash(config.SpecialSlots, types.CSSLOT_ENTITLEMENTS_DER) == nil {
 			config.NSpecialSlots = 5
@@ -528,7 +528,7 @@ func Sign(r io.Reader, config *Config) ([]byte, error) {
 				return nil, fmt.Errorf("failed to hash entitlements asn1/der blob: %v", err)
 			}
 			if prev := previousSlotHash(config.SpecialSlots, types.CSSLOT_ENTITLEMENTS_DER); prev != nil && !bytes.Equal(prev, config.SlotHashes.EntitlementsDER) {
-				return nil, fmt.Errorf("previous and calulated entitlements asn1/der hashes do not match")
+				return nil, fmt.Errorf("previous and calculated entitlements asn1/der hashes do not match")
 			}
 		}
 	}
@@ -626,7 +626,7 @@ func createCodeDirectory(r io.Reader, config *Config) (*bytes.Buffer, error) {
 		}
 		config.SlotHashes.InfoPlist = h.Sum(nil)
 		if prev := previousSlotHash(config.SpecialSlots, types.CSSLOT_INFOSLOT); prev != nil && !bytes.Equal(prev, config.SlotHashes.InfoPlist) {
-			return nil, fmt.Errorf("previous and calulated Info.plist hashes do not match")
+			return nil, fmt.Errorf("previous and calculated Info.plist hashes do not match")
 		}
 	}
 

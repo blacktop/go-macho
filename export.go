@@ -598,6 +598,19 @@ func (f *File) createContiguousSegmentMap(baseAddress uint64) exportSegMap {
 	return fileMap
 }
 
+// sha256SpecialSlots returns the special slots of the first SHA-256 code
+// directory. codesign.Sign writes a single SHA-256 directory, so slot hashes of
+// any other digest can be neither compared with its hashes nor copied into it;
+// without a SHA-256 directory the new signature starts from empty slots.
+func sha256SpecialSlots(dirs []ctypes.CodeDirectory) []ctypes.SpecialSlot {
+	for _, cd := range dirs {
+		if cd.Header.HashType == ctypes.HASHTYPE_SHA256 {
+			return cd.SpecialSlots
+		}
+	}
+	return nil
+}
+
 func (f *File) CodeSign(config *codesign.Config) error {
 	var cs *CodeSignature
 
@@ -645,7 +658,7 @@ func (f *File) CodeSign(config *codesign.Config) error {
 				config.EntitlementsDER = []byte(cs.EntitlementsDER)
 			}
 			if config.SpecialSlots == nil {
-				config.SpecialSlots = cs.CodeDirectories[0].SpecialSlots
+				config.SpecialSlots = sha256SpecialSlots(cs.CodeDirectories)
 			}
 			if config.RuntimeVersion == 0 {
 				if cs.CodeDirectories[0].Header.Runtime != 0 {
