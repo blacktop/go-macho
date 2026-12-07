@@ -3514,15 +3514,13 @@ func (f *File) createSymtabWithIndexMap(offset uint32, segMap exportSegMap, loca
 		if err != nil {
 			return 0, 0, 0, nil, nil, nil, err
 		}
-		if lsym.Type.IsUndefinedSym() {
-			// Extra imports carry their resolved target only for matching.
-			lsym.Value = 0
-		}
 		e := symEntry{sym: lsym, name: lsym.Name, orig: -1}
 		switch {
 		case !lsym.Type.IsExternalSym():
 			localSyms = append(localSyms, e)
 		case lsym.Type.IsUndefinedSym():
+			// Extra imports carry their resolved target only for matching.
+			e.sym.Value = 0
 			undefSyms = append(undefSyms, e)
 		default:
 			extdefSyms = append(extdefSyms, e)
