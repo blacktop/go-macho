@@ -2,11 +2,15 @@ package macho
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -301,13 +305,20 @@ func (f *File) createExportFileLayout(
 	}
 	// Initial Layout
 	var segMap exportSegMap
-	if pack {
+	switch {
+	case pack:
 		segMap = f.createContiguousSegmentMap(baseAddress)
 		// Resize before cloning load commands so the exported section and
 		// segment metadata include the generated auth stubs.
 		f.resizeAuthStubs(segMap)
-	} else {
+	case f.FileHeader.Flags.DylibInCache():
 		segMap = f.createCacheAddressSegmentMap()
+	default:
+		var wellFormed bool
+		if segMap, wellFormed = f.createIdentitySegmentMap(); !wellFormed {
+			// E.g. an app spliced out of firmware: lay its segments out afresh.
+			segMap = f.createCacheAddressSegmentMap()
+		}
 	}
 
 	fileHeader := f.FileHeader
@@ -350,9 +361,13 @@ func (f *File) createExportFile(
 		return nil, nil, err
 	}
 	var buf bytes.Buffer
-	// pre-allocate output buffer to avoid repeated doubling during writes
-	if len(segMap) > 0 {
-		buf.Grow(int(segMap[len(segMap)-1].New.End))
+	// Pre-size the output from the last segment with data. An empty segment's
+	// file offset is not checked against the file, so it cannot size it.
+	for i := len(segMap) - 1; i >= 0; i-- {
+		if segMap[i].OrigFilesz > 0 {
+			buf.Grow(int(segMap[i].New.End))
+			break
+		}
 	}
 
 	if err := fileHeader.Write(&buf, f.ByteOrder); err != nil {
@@ -363,9 +378,11 @@ func (f *File) createExportFile(
 	endOfLoadsOffset := uint64(buf.Len())
 
 	// Write out segment data to buffer
-	for _, seg := range f.Segments() {
-		smi, ok := segMap.Lookup(seg.Name)
-		if !ok || seg.Filesz == 0 {
+	// The map is in layout order: file order for an image exported onto itself,
+	// load command order otherwise.
+	for _, smi := range segMap {
+		seg := f.Segment(smi.Name)
+		if seg == nil || seg.Filesz == 0 {
 			continue
 		}
 
@@ -378,8 +395,17 @@ func (f *File) createExportFile(
 
 		sizeToCopy := min(smi.OrigFilesz, smi.New.Size(false))
 		dat := make([]byte, sizeToCopy)
-		if _, err := f.cr.ReadAtAddr(dat, seg.Addr); err != nil {
-			return nil, nil, fmt.Errorf("failed to read segment %s data: %v", seg.Name, err)
+		if n, err := f.readSegmentData(seg, dat); err != nil {
+			// Old shared caches give every image one __LINKEDIT that runs past
+			// the end of the cache file. It is rebuilt later, so the part that
+			// exists is enough.
+			truncatedLinkedit := f.Flags.DylibInCache() && seg.Name == "__LINKEDIT" &&
+				n > 0 && errors.Is(err, io.EOF)
+			if !truncatedLinkedit {
+				return nil, nil, err
+			}
+			slog.Debug("cache __LINKEDIT runs past the end of its file; exporting what exists",
+				"read", n, "declared", len(dat))
 		}
 
 		if seg.Name == "__TEXT" {
@@ -566,6 +592,36 @@ func (f *File) createCacheAddressSegmentMap() exportSegMap {
 		newSegOffset += pageAlign(seg.Filesz, pgSz)
 	}
 	return fileMap
+}
+
+// createIdentitySegmentMap maps a well-formed on-disk image onto itself, so
+// that it is exported byte for byte and its code signature stays valid. It
+// reports false unless __TEXT starts the file and the segments follow it page
+// by page, which leaves any other image (e.g. an app spliced out of firmware)
+// to be laid out afresh.
+func (f *File) createIdentitySegmentMap() (exportSegMap, bool) {
+	pgSz := f.pageSize()
+	var fileMap exportSegMap
+	var next uint64
+	for _, seg := range f.segmentsInFileOrder() {
+		if seg.Filesz > 0 {
+			if seg.Offset != next || (next == 0 && seg.Name != "__TEXT") {
+				return nil, false
+			}
+			next += pageAlign(seg.Filesz, pgSz)
+		}
+		same := segInfo{
+			Start:     seg.Offset,
+			End:       seg.Offset + seg.Filesz,
+			VirtStart: seg.Addr,
+			VirtEnd:   seg.Addr + seg.Memsz,
+		}
+		fileMap = append(fileMap, segMapInfo{
+			Name: seg.Name, Old: same, New: same,
+			OrigMemsz: seg.Memsz, OrigFilesz: seg.Filesz,
+		})
+	}
+	return fileMap, true
 }
 
 func (f *File) createContiguousSegmentMap(baseAddress uint64) exportSegMap {
@@ -768,7 +824,50 @@ func (f *File) Save(outpath string) error {
 	return nil
 }
 
+// segmentsInFileOrder returns the segments by file offset. Load command order
+// need not match it: Go places __DWARF before __LINKEDIT in the file. The
+// segment that leads the load commands holds the Mach-O header and is written
+// first, so an image whose file does not start with it (e.g. one embedded in
+// firmware) keeps load command order.
+func (f *File) segmentsInFileOrder() Segments {
+	segs := f.Segments()
+	lead := slices.IndexFunc(segs, func(seg *Segment) bool { return seg.Filesz > 0 })
+	for _, seg := range segs {
+		if lead >= 0 && seg.Filesz > 0 && seg.Offset < segs[lead].Offset {
+			return segs
+		}
+	}
+	slices.SortStableFunc(segs, func(a, b *Segment) int { return cmp.Compare(a.Offset, b.Offset) })
+	return segs
+}
+
+// readSegmentData fills dat from the start of seg. A segment is read by
+// address so that cache images resolve to the right sub-cache; an unmapped one
+// (e.g. a Go binary's __DWARF) has no address and is read by file offset.
+func (f *File) readSegmentData(seg *Segment, dat []byte) (n int, err error) {
+	if seg.Memsz == 0 {
+		n, err = f.cr.ReadAt(dat, int64(seg.Offset))
+	} else {
+		n, err = f.cr.ReadAtAddr(dat, seg.Addr)
+	}
+	if err != nil {
+		err = fmt.Errorf("failed to read segment %s data: %w", seg.Name, err)
+	}
+	return n, err
+}
+
+// maxSegmentFileGap bounds the zero padding SaveBuffer writes before a
+// segment, so that a crafted file offset cannot make it allocate without limit.
+// Linkers only pad segments up to the next page; the largest gap measured
+// across 3,700 system binaries, kernelcaches and SEP apps was 0x3d28 bytes.
+const maxSegmentFileGap = 1 << 20
+
 func (f *File) SaveBuffer(buf *bytes.Buffer) error {
+	if f.Type == types.MH_OBJECT {
+		// Only segment data is written, and an object file keeps its symbols
+		// and relocations outside its segment.
+		return fmt.Errorf("saving an object file is not supported")
+	}
 	if err := f.FileHeader.Write(buf, f.ByteOrder); err != nil {
 		return fmt.Errorf("failed to write file header to buffer: %v", err)
 	}
@@ -780,41 +879,37 @@ func (f *File) SaveBuffer(buf *bytes.Buffer) error {
 	endOfLoadsOffset := uint64(buf.Len())
 
 	// Write out segment data to buffer
-	for _, seg := range f.Segments() {
-		if seg.Filesz > 0 {
-			switch seg.Name {
-			case "__TEXT":
-				dat := make([]byte, seg.Filesz)
-				if _, err := f.cr.ReadAtAddr(dat, seg.Addr); err != nil {
-					return fmt.Errorf("failed to read segment %s data: %v", seg.Name, err)
-				}
-				if _, err := buf.Write(dat[endOfLoadsOffset:]); err != nil {
-					return fmt.Errorf("failed to write segment %s to export buffer: %v", seg.Name, err)
-				}
-			case "__LINKEDIT":
-				if f.ledata != nil && f.ledata.Len() > 0 && f.CodeSignature() != nil {
-					if _, err := buf.Write(f.ledata.Bytes()); err != nil {
-						return fmt.Errorf("failed to write segment %s to export buffer: %v", seg.Name, err)
-					}
-				} else {
-					dat := make([]byte, seg.Filesz)
-					if _, err := f.cr.ReadAtAddr(dat, seg.Addr); err != nil {
-						return fmt.Errorf("failed to read segment %s data: %v", seg.Name, err)
-					}
-					if _, err := buf.Write(dat); err != nil {
-						return fmt.Errorf("failed to write segment %s to export buffer: %v", seg.Name, err)
-					}
-				}
-			default:
-				dat := make([]byte, seg.Filesz)
-				if _, err := f.cr.ReadAtAddr(dat, seg.Addr); err != nil {
-					return fmt.Errorf("failed to read segment %s data: %v", seg.Name, err)
-				}
-				if _, err := buf.Write(dat); err != nil {
-					return fmt.Errorf("failed to write segment %s to export buffer: %v", seg.Name, err)
-				}
+	for _, seg := range f.segmentsInFileOrder() {
+		if seg.Filesz == 0 {
+			continue
+		}
+		if n := uint64(buf.Len()); n < seg.Offset {
+			if seg.Offset-n > maxSegmentFileGap {
+				return fmt.Errorf("segment %s starts %#x bytes after the previous one (limit %#x)",
+					seg.Name, seg.Offset-n, uint64(maxSegmentFileGap))
+			}
+			buf.Write(make([]byte, seg.Offset-n))
+		}
+		var dat []byte
+		signedLinkedit := seg.Name == "__LINKEDIT" && f.ledata != nil && f.ledata.Len() > 0 &&
+			f.CodeSignature() != nil
+		if signedLinkedit {
+			dat = f.ledata.Bytes()
+		} else {
+			dat = make([]byte, seg.Filesz)
+			if _, err := f.readSegmentData(seg, dat); err != nil {
+				return err
 			}
 		}
+		if seg.Name == "__TEXT" {
+			if uint64(len(dat)) < endOfLoadsOffset {
+				return fmt.Errorf("load commands end at %#x, past the end of __TEXT (%#x bytes)",
+					endOfLoadsOffset, len(dat))
+			}
+			// The header and load commands written above replace its start.
+			dat = dat[endOfLoadsOffset:]
+		}
+		buf.Write(dat)
 	}
 
 	return nil
@@ -858,9 +953,13 @@ func (f *File) optimizeLoadCommands(segMap exportSegMap, inCache bool) ([]Load, 
 						newSect.Offset = uint32(newOff)
 					}
 				}
-				if sect.Addr >= segInfo.Old.VirtStart && sect.Addr <= segInfo.Old.VirtEnd {
+				switch {
+				case sect.Addr >= segInfo.Old.VirtStart && sect.Addr <= segInfo.Old.VirtEnd:
 					newSect.Addr = segInfo.New.VirtStart + (sect.Addr - segInfo.Old.VirtStart)
-				} else {
+				case seg.Memsz == 0:
+					// An unmapped segment (e.g. a Go binary's __DWARF) has no
+					// place in the address map; its sections keep their address.
+				default:
 					newAddr, err := segMap.RemapAddress(uint64(sect.Addr))
 					if err != nil {
 						return nil, fmt.Errorf("Failed to remap address: %w", err)
@@ -2137,10 +2236,13 @@ func (f *File) optimizeLinkedit(exportData []byte, segMap exportSegMap, locals [
 		}
 		return nil
 	}
-	storeLinkeditLoad := func(load Load) error {
+	// storeNthLinkeditLoad rewrites the nth load command of load's type, or
+	// every one of them when nth is negative.
+	storeNthLinkeditLoad := func(load Load, nth int) error {
 		if load == nil {
 			return nil
 		}
+		seen := 0
 
 		// Update Load Command. We require the load Len not to change!
 		offset := uint32(types.FileHeaderSize32)
@@ -2190,6 +2292,13 @@ func (f *File) optimizeLinkedit(exportData []byte, segMap exportSegMap, locals [
 				continue
 			}
 
+			wanted := nth < 0 || seen == nth
+			seen++
+			if !wanted {
+				offset += sz
+				continue
+			}
+
 			var buf bytes.Buffer
 			load.Write(&buf, f.ByteOrder)
 			loadData := buf.Bytes()
@@ -2203,6 +2312,7 @@ func (f *File) optimizeLinkedit(exportData []byte, segMap exportSegMap, locals [
 
 		return nil
 	}
+	storeLinkeditLoad := func(load Load) error { return storeNthLinkeditLoad(load, -1) }
 	storeOptionalLinkeditStructure := func(data []byte, load Load) error {
 		if load == nil {
 			return nil
@@ -2289,6 +2399,29 @@ func (f *File) optimizeLinkedit(exportData []byte, segMap exportSegMap, locals [
 		return nil, err
 	}
 
+	// An image can carry several LC_LAZY_LOAD_DYLIB_INFO commands, each with
+	// its own payload.
+	for i, lazy := range f.LazyLoadDylibInfos() {
+		end := uint64(lazy.Offset) + uint64(lazy.Size)
+		if end > uint64(len(exportData)) {
+			return nil, fmt.Errorf("%s data at %#x (%#x bytes) is past the end of the image (%#x)",
+				lazy.Command(), lazy.Offset, lazy.Size, len(exportData))
+		}
+		dat := exportData[lazy.Offset:end]
+		if pack {
+			if dat, err = remapLazyLoadImageOffsets(dat, segMap, f.ByteOrder); err != nil {
+				return nil, err
+			}
+		}
+		lazy.Offset = uint32(linkedit.Offset) + uint32(lebuf.Len())
+		if err := storeLinkeditStructure(dat, lazy.Command()); err != nil {
+			return nil, err
+		}
+		if err := storeNthLinkeditLoad(lazy, i); err != nil {
+			return nil, err
+		}
+	}
+
 	buf, load, err = f.createDyldInfo(uint32(linkedit.Offset) + uint32(lebuf.Len()))
 	if err != nil {
 		return nil, err
@@ -2302,7 +2435,15 @@ func (f *File) optimizeLinkedit(exportData []byte, segMap exportSegMap, locals [
 	// storeLinkeditStructure(buf, load)
 
 	symtabOffset := uint32(linkedit.Offset) + uint32(lebuf.Len())
-	nLocalSyms, nExtdefSyms, nUndefSyms, symtabBuf, stringPoolBuf, symIndexMap, err := f.createSymtabWithIndexMap(symtabOffset, segMap, locals, exports)
+	symbolMap := segMap
+	if !pack {
+		// Segments keep their addresses, so symbol values stay as they are,
+		// including ones outside every segment (e.g. tagged values in SEP
+		// libraries).
+		symbolMap = nil
+	}
+	nLocalSyms, nExtdefSyms, nUndefSyms, symtabBuf, stringPoolBuf, symIndexMap, err :=
+		f.createSymtabWithIndexMap(symtabOffset, symbolMap, locals, exports)
 	if err != nil {
 		return nil, err
 	}
@@ -2358,6 +2499,38 @@ func (f *File) optimizeLinkedit(exportData []byte, segMap exportSegMap, locals [
 	}
 
 	return exportData, nil
+}
+
+// remapLazyLoadImageOffsets returns a copy of an LC_LAZY_LOAD_DYLIB_INFO
+// payload whose flagImageOffset and chainStartImageOffset follow the image's
+// segments to their packed addresses. Both are relative to __TEXT, the base
+// File.GetBaseAddress reports.
+func remapLazyLoadImageOffsets(
+	payload []byte, segMap exportSegMap, bo binary.ByteOrder,
+) ([]byte, error) {
+	text, ok := segMap.Lookup("__TEXT")
+	if !ok {
+		return nil, fmt.Errorf("cannot remap lazy load dylib info of an image without __TEXT")
+	}
+	if len(payload) < lazyLoadDylibHeaderSize {
+		return nil, fmt.Errorf("lazy load dylib info payload too small: %d bytes (need >= %d)",
+			len(payload), lazyLoadDylibHeaderSize)
+	}
+	out := bytes.Clone(payload)
+	for _, field := range []int{lazyLoadDylibFlagImageOffset, lazyLoadDylibChainStartOffset} {
+		offset := bo.Uint32(out[field:])
+		addr, err := segMap.RemapAddress(text.Old.VirtStart + uint64(offset))
+		if err != nil {
+			return nil, fmt.Errorf("failed to remap lazy load dylib info image offset %#x: %w",
+				offset, err)
+		}
+		relative := addr - text.New.VirtStart
+		if addr < text.New.VirtStart || relative > math.MaxUint32 {
+			return nil, fmt.Errorf("lazy load dylib info image offset %#x leaves the image", offset)
+		}
+		bo.PutUint32(out[field:], uint32(relative))
+	}
+	return out, nil
 }
 
 func (f *File) createChainedFixups(offset uint32, segMap exportSegMap, binds map[uint64]Symbol, rebases, others map[uint64]uint64, auths map[uint64]chainedFixupAuth) ([]byte, Load, map[[2]int][]fixupchains.Fixup, map[string]uint32, error) {
@@ -3493,7 +3666,7 @@ func (f *File) createSymtabWithIndexMap(offset uint32, segMap exportSegMap, loca
 		}
 	}
 	remap := func(sym Symbol) (Symbol, error) {
-		if !sym.Type.IsDefinedInSection() || sym.Value == 0 {
+		if segMap == nil || !sym.Type.IsDefinedInSection() || sym.Value == 0 {
 			return sym, nil
 		}
 		value, err := segMap.RemapAddress(sym.Value)

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -672,6 +673,439 @@ func TestOptimizeLoadCommandsAssignsGrownSectionOffset(t *testing.T) {
 	}
 }
 
+// The kernel carries empty segments (e.g. __PRELINK_TEXT) whose zero-sized
+// section sits at the segment address and must move with it.
+func TestOptimizeLoadCommandsMovesSectionOfEmptySegment(t *testing.T) {
+	section := &types.Section{SectionHeader: types.SectionHeader{
+		Name: "__text",
+		Seg:  "__PRELINK_TEXT",
+		Addr: 0x1000,
+	}}
+	segment := &Segment{
+		SegmentHeader: SegmentHeader{
+			LoadCmd: types.LC_SEGMENT_64,
+			Name:    "__PRELINK_TEXT",
+			Addr:    0x1000,
+			Nsect:   1,
+		},
+		sections: []*types.Section{section},
+	}
+	f := &File{FileTOC: FileTOC{Loads: loads{segment}, Sections: []*types.Section{section}}}
+	segMap := exportSegMap{{
+		Name: "__PRELINK_TEXT",
+		Old:  segInfo{VirtStart: 0x1000, VirtEnd: 0x1000},
+		New:  segInfo{VirtStart: 0x8000, VirtEnd: 0x8000},
+	}}
+
+	newLoads, err := f.optimizeLoadCommands(segMap, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := newLoads[0].(*Segment).sections[0].Addr
+	if want := uint64(0x8000); got != want {
+		t.Fatalf("section address = %#x, want %#x", got, want)
+	}
+}
+
+func segment64(name string, addr, memsz, offset, filesz uint64, nsect uint32) types.Segment64 {
+	seg := types.Segment64{
+		LoadCmd: types.LC_SEGMENT_64,
+		Len:     uint32(binary.Size(types.Segment64{}) + int(nsect)*binary.Size(types.Section64{})),
+		Addr:    addr, Memsz: memsz, Offset: offset, Filesz: filesz,
+		Nsect: nsect,
+	}
+	copy(seg.Name[:], name)
+	return seg
+}
+
+// machOImage returns a size-byte arm64 image that starts with header and the
+// given load commands (a types.Section64 belongs to the segment before it),
+// and the offset at which those commands end.
+func machOImage(t *testing.T, header types.FileHeader, size int, commands ...any) ([]byte, int) {
+	t.Helper()
+	var loadData bytes.Buffer
+	for _, command := range commands {
+		if _, isSection := command.(types.Section64); !isSection {
+			header.NCommands++
+		}
+		if err := binary.Write(&loadData, binary.LittleEndian, command); err != nil {
+			t.Fatal(err)
+		}
+	}
+	header.Magic, header.CPU = types.Magic64, types.CPUArm64
+	header.SizeCommands = uint32(loadData.Len())
+	data := make([]byte, size)
+	loadsEnd := header.Put(data, binary.LittleEndian)
+	loadsEnd += copy(data[loadsEnd:], loadData.Bytes())
+	return data, loadsEnd
+}
+
+const testPage = 0x4000
+
+// outOfOrderMachO builds an image laid out like a Go binary: __LINKEDIT comes
+// before __DWARF in the load commands but after it in the file, __DWARF is not
+// mapped, and the file does not end on a page boundary.
+func outOfOrderMachO(t *testing.T) []byte {
+	t.Helper()
+	const tail = 0x123
+	debug := types.Section64{Addr: 0x9000, Size: 0x10, Offset: testPage}
+	copy(debug.Name[:], "__zdebug_line")
+	copy(debug.Seg[:], "__DWARF")
+	data, loadsEnd := machOImage(t, types.FileHeader{Type: types.MH_EXECUTE}, 2*testPage+tail,
+		segment64("__TEXT", 0x100000000, testPage, 0, testPage, 0),
+		segment64("__LINKEDIT", 0x100004000, testPage, 2*testPage, tail, 0),
+		segment64("__DWARF", 0, 0, testPage, testPage, 1),
+		debug,
+	)
+	for i := loadsEnd; i < len(data); i++ {
+		data[i] = byte(0xa0 + i/testPage)
+	}
+	return data
+}
+
+func TestSaveBufferReproducesOutOfOrderImage(t *testing.T) {
+	data := outOfOrderMachO(t)
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved bytes.Buffer
+	if err := f.SaveBuffer(&saved); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(saved.Bytes(), data) {
+		t.Fatalf("saved image differs from its source (%d bytes, want %d)", saved.Len(), len(data))
+	}
+}
+
+func TestExportReproducesOnDiskImage(t *testing.T) {
+	data := outOfOrderMachO(t)
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exported := exportAndReopen(t, f, nil); !bytes.Equal(exported, data) {
+		t.Fatalf("exported image differs from its source (%d bytes, want %d)",
+			len(exported), len(data))
+	}
+}
+
+// Only an image that is already packed from the start of the file is exported
+// onto itself. Anything else (e.g. an app spliced out of firmware) keeps the
+// layout Export has always given it.
+func TestIdentitySegmentMapRejectsImagesThatNeedLayout(t *testing.T) {
+	segment := func(name string, offset uint64) *Segment {
+		return &Segment{SegmentHeader: SegmentHeader{
+			LoadCmd: types.LC_SEGMENT_64, Name: name, Offset: offset, Filesz: testPage,
+		}}
+	}
+	for name, segments := range map[string]loads{
+		"leading segment is not first in the file": {
+			segment("__TEXT", 2*testPage), segment("__DATA", testPage),
+		},
+		"gap between segments": {
+			segment("__TEXT", 0), segment("__DATA", 2*testPage),
+		},
+		"file does not start with __TEXT": {
+			segment("__DATA", 0), segment("__TEXT", testPage),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &File{FileTOC: FileTOC{
+				FileHeader: types.FileHeader{Magic: types.Magic64, CPU: types.CPUArm64},
+				Loads:      segments,
+			}}
+			if segMap, ok := f.createIdentitySegmentMap(); ok {
+				t.Fatalf("got identity map %+v, want the image laid out afresh", segMap)
+			}
+		})
+	}
+}
+
+// SEP apps carry an LC_SEP_UNKNOWN_2 longer than a linkedit_data_command: a
+// list of words ending in 0xffffffff. Rewriting the command must keep it.
+func TestExportKeepsVariableLengthSepCommand(t *testing.T) {
+	sepCommand := []byte{
+		0x02, 0x00, 0x00, 0x08, 0x18, 0x00, 0x00, 0x00, // LC_SEP_UNKNOWN_2, 24 bytes
+		0x01, 0x00, 0x00, 0x00, 0xc0, 0x78, 0x00, 0x00,
+		0x00, 0x80, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+	}
+	data, loadsEnd := machOImage(t, types.FileHeader{Type: types.MH_EXECUTE}, testPage,
+		segment64("__TEXT", 0x100000000, testPage, 0, testPage, 0),
+		sepCommand,
+	)
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.LoadSize(); got != f.SizeCommands {
+		t.Errorf("load commands size = %d, want the header's %d", got, f.SizeCommands)
+	}
+
+	_, exported := exportAndReopen(t, f, nil)
+	if !bytes.Equal(exported[:loadsEnd], data[:loadsEnd]) {
+		t.Fatalf("load commands = %x\nwant %x", exported[:loadsEnd], data[:loadsEnd])
+	}
+}
+
+// SEP's libShared is a cache image whose symbol values carry a tag in their
+// top bits. Without packing nothing moves, so they must pass through unchanged.
+func TestExportKeepsSymbolValuesOutsideSegments(t *testing.T) {
+	const tagged = 0x0018000000004010
+	strtab := []byte("\x00_tagged\x00")
+	symoff, stroff := uint32(testPage+0x100), uint32(testPage+0x200)
+	header := types.FileHeader{Type: types.MH_DYLIB, Flags: types.DylibInCache}
+	data, _ := machOImage(t, header, 2*testPage,
+		segment64("__TEXT", 0x4000, testPage, 0, testPage, 0),
+		segment64("__LINKEDIT", 0x8000, testPage, testPage, testPage, 0),
+		types.SymtabCmd{
+			LoadCmd: types.LC_SYMTAB, Len: uint32(binary.Size(types.SymtabCmd{})),
+			Symoff: symoff, Nsyms: 1, Stroff: stroff, Strsize: uint32(len(strtab)),
+		},
+		types.DysymtabCmd{
+			LoadCmd: types.LC_DYSYMTAB, Len: uint32(binary.Size(types.DysymtabCmd{})),
+			Nlocalsym: 1,
+		},
+	)
+	symbol := types.Nlist64{Nlist: types.Nlist{Name: 1, Type: types.N_SECT, Sect: 1}, Value: tagged}
+	var nlist bytes.Buffer
+	if err := binary.Write(&nlist, binary.LittleEndian, symbol); err != nil {
+		t.Fatal(err)
+	}
+	copy(data[symoff:], nlist.Bytes())
+	copy(data[stroff:], strtab)
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, _ := exportAndReopen(t, f, nil)
+	if len(out.Symtab.Syms) != 1 || out.Symtab.Syms[0].Value != tagged {
+		t.Fatalf("exported symbols = %+v, want _tagged at %#x", out.Symtab.Syms, uint64(tagged))
+	}
+}
+
+// Packing moves segments, so the image-relative offsets inside a lazy load
+// payload have to follow them.
+func TestRemapLazyLoadImageOffsets(t *testing.T) {
+	segMap := exportSegMap{{
+		Name: "__TEXT",
+		Old:  segInfo{VirtStart: 0x10000, VirtEnd: 0x14000},
+		New:  segInfo{VirtStart: 0x8000, VirtEnd: 0xc000},
+	}, {
+		Name: "__DATA",
+		Old:  segInfo{VirtStart: 0x20000, VirtEnd: 0x24000},
+		New:  segInfo{VirtStart: 0xc000, VirtEnd: 0x10000},
+	}}
+	payload := make([]byte, 24)
+	binary.LittleEndian.PutUint32(payload[4:], 0x10010)  // flag, in __DATA
+	binary.LittleEndian.PutUint32(payload[12:], 0x10020) // chain start, in __DATA
+	binary.LittleEndian.PutUint32(payload[16:], 7)       // symbol count, untouched
+
+	got, err := remapLazyLoadImageOffsets(payload, segMap, binary.LittleEndian)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []struct {
+		at   int
+		want uint32
+	}{{4, 0x4010}, {12, 0x4020}, {16, 7}} {
+		if v := binary.LittleEndian.Uint32(got[field.at:]); v != field.want {
+			t.Errorf("payload word at %d = %#x, want %#x", field.at, v, field.want)
+		}
+	}
+	if binary.LittleEndian.Uint32(payload[4:]) != 0x10010 {
+		t.Error("the source payload was modified")
+	}
+}
+
+// zeroExtendedReader lets reads past the data succeed, as a sparse file or a
+// custom backing store would, so that only the gap check can stop SaveBuffer.
+type zeroExtendedReader []byte
+
+func (r zeroExtendedReader) ReadAt(p []byte, off int64) (int, error) {
+	clear(p)
+	if off < int64(len(r)) {
+		copy(p, r[off:])
+	}
+	return len(p), nil
+}
+
+func TestSaveBufferRejectsHugeSegmentGap(t *testing.T) {
+	const farAway = 64 << 20
+	data, _ := machOImage(t, types.FileHeader{Type: types.MH_EXECUTE}, testPage,
+		segment64("__TEXT", 0x100000000, testPage, 0, testPage, 0),
+		segment64("__DATA", 0x100004000, testPage, farAway, testPage, 0),
+	)
+	f, err := NewFile(zeroExtendedReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireErrorContains(t, f.SaveBuffer(new(bytes.Buffer)), "starts")
+}
+
+func TestSaveBufferRejectsLoadCommandsPastText(t *testing.T) {
+	data, _ := machOImage(t, types.FileHeader{Type: types.MH_EXECUTE}, testPage,
+		segment64("__TEXT", 0x100000000, testPage, 0, 0x40, 0),
+	)
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireErrorContains(t, f.SaveBuffer(new(bytes.Buffer)), "past the end of __TEXT")
+}
+
+// An empty segment's file offset is never checked against the file, so it
+// must not size the export buffer.
+func TestExportIgnoresOffsetOfEmptySegment(t *testing.T) {
+	data, _ := machOImage(t, types.FileHeader{Type: types.MH_EXECUTE}, testPage,
+		segment64("__TEXT", 0x100000000, testPage, 0, testPage, 0),
+		segment64("__EMPTY", 0x100004000, 0, 1<<62, 0, 0),
+	)
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Export(filepath.Join(t.TempDir(), "exported"), nil, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSaveBufferRejectsObjectFile(t *testing.T) {
+	f := &File{FileTOC: FileTOC{FileHeader: types.FileHeader{Type: types.MH_OBJECT}}}
+	requireErrorContains(t, f.SaveBuffer(new(bytes.Buffer)), "object file")
+}
+
+// Old shared caches give every image one __LINKEDIT that is declared larger
+// than the cache file.
+func TestCreateExportFileAcceptsLinkeditPastEndOfCache(t *testing.T) {
+	// Half of the declared __LINKEDIT exists.
+	header := types.FileHeader{Type: types.MH_DYLIB, Flags: types.DylibInCache}
+	data, loadsEnd := machOImage(t, header, 2*testPage,
+		segment64("__TEXT", 0x180000000, testPage, 0, testPage, 0),
+		segment64("__LINKEDIT", 0x180004000, 2*testPage, testPage, 2*testPage, 0),
+	)
+	for i := loadsEnd; i < len(data); i++ {
+		data[i] = 0xee
+	}
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	segMap, fileHeader, loadData, err := f.createExportFileLayout(0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exported, _, err := f.createExportFile(segMap, fileHeader, loadData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(exported[testPage:2*testPage], data[testPage:]) {
+		t.Fatal("the part of __LINKEDIT that exists was not copied")
+	}
+}
+
+// A __LINKEDIT that starts past the end of the cache file has nothing to
+// export, unlike one that is merely cut short.
+func TestCreateExportFileRejectsMissingLinkedit(t *testing.T) {
+	header := types.FileHeader{Type: types.MH_DYLIB, Flags: types.DylibInCache}
+	data, _ := machOImage(t, header, testPage,
+		segment64("__TEXT", 0x180000000, testPage, 0, testPage, 0),
+		segment64("__LINKEDIT", 0x180004000, testPage, 2*testPage, testPage, 0),
+	)
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	segMap, fileHeader, loadData, err := f.createExportFileLayout(0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = f.createExportFile(segMap, fileHeader, loadData)
+	requireErrorContains(t, err, "__LINKEDIT")
+}
+
+// A lazy load payload that claims to run past the image must fail cleanly
+// rather than panic.
+func TestExportRejectsLazyLoadPayloadPastImage(t *testing.T) {
+	header := types.FileHeader{Type: types.MH_DYLIB, Flags: types.DylibInCache}
+	data, _ := machOImage(t, header, 2*testPage,
+		segment64("__TEXT", 0x180000000, testPage, 0, testPage, 0),
+		segment64("__LINKEDIT", 0x180004000, testPage, testPage, testPage, 0),
+		types.SymtabCmd{
+			LoadCmd: types.LC_SYMTAB, Len: uint32(binary.Size(types.SymtabCmd{})),
+			Symoff: testPage, Stroff: testPage,
+		},
+		types.DysymtabCmd{
+			LoadCmd: types.LC_DYSYMTAB, Len: uint32(binary.Size(types.DysymtabCmd{})),
+		},
+		types.LinkEditDataCmd{
+			LoadCmd: types.LC_LAZY_LOAD_DYLIB_INFO,
+			Len:     uint32(binary.Size(types.LinkEditDataCmd{})),
+			Offset:  testPage + 0x100,
+			Size:    0xffffff00,
+		},
+	)
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.Export(filepath.Join(t.TempDir(), "exported"), nil, 0, nil)
+	requireErrorContains(t, err, "past the end of the image")
+}
+
+// An image can carry several LC_LAZY_LOAD_DYLIB_INFO commands. Each payload
+// lives in the cache's __LINKEDIT and must follow the image into the rebuilt one.
+func TestExportCarriesLazyLoadDylibInfoPayloads(t *testing.T) {
+	payloads := [][]byte{bytes.Repeat([]byte{0xa1}, 0x10), bytes.Repeat([]byte{0xb2}, 0x18)}
+	payloadOffsets := []uint32{testPage + 0x100, testPage + 0x200}
+	commands := []any{
+		segment64("__TEXT", 0x180000000, testPage, 0, testPage, 0),
+		segment64("__LINKEDIT", 0x180004000, testPage, testPage, testPage, 0),
+		types.SymtabCmd{
+			LoadCmd: types.LC_SYMTAB, Len: uint32(binary.Size(types.SymtabCmd{})),
+			Symoff: testPage, Stroff: testPage,
+		},
+		types.DysymtabCmd{
+			LoadCmd: types.LC_DYSYMTAB, Len: uint32(binary.Size(types.DysymtabCmd{})),
+		},
+	}
+	for i, payload := range payloads {
+		commands = append(commands, types.LinkEditDataCmd{
+			LoadCmd: types.LC_LAZY_LOAD_DYLIB_INFO,
+			Len:     uint32(binary.Size(types.LinkEditDataCmd{})),
+			Offset:  payloadOffsets[i],
+			Size:    uint32(len(payload)),
+		})
+	}
+	header := types.FileHeader{Type: types.MH_DYLIB, Flags: types.DylibInCache}
+	data, _ := machOImage(t, header, 2*testPage, commands...)
+	for i, payload := range payloads {
+		copy(data[payloadOffsets[i]:], payload)
+	}
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, exported := exportAndReopen(t, f, nil)
+	infos := out.LazyLoadDylibInfos()
+	if len(infos) != len(payloads) {
+		t.Fatalf("exported image has %d lazy load commands, want %d", len(infos), len(payloads))
+	}
+	for i, info := range infos {
+		end := uint64(info.Offset) + uint64(info.Size)
+		if end > uint64(len(exported)) {
+			t.Fatalf("lazy load command %d ends at %#x, past the end of the file (%#x)",
+				i, end, len(exported))
+		}
+		if got := exported[info.Offset:end]; !bytes.Equal(got, payloads[i]) {
+			t.Errorf("lazy load command %d payload = %x, want %x", i, got, payloads[i])
+		}
+	}
+}
+
 func TestPointerAlignPad(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -1213,6 +1647,33 @@ func TestCreateSymtabKeepsResolvedImportsUndefined(t *testing.T) {
 	}
 	if want := []uint32{2, types.INDIRECT_SYMBOL_LOCAL, 1}; !slices.Equal(f.Dysymtab.IndirectSyms, want) {
 		t.Fatalf("indirect symbols = %#x, want %#x", f.Dysymtab.IndirectSyms, want)
+	}
+}
+
+// Callers pass local type-0 extras to name addresses (ObjC methods, stub
+// islands); only extras written as imports lose their value.
+func TestCreateSymtabKeepsAddressesOfLocalExtras(t *testing.T) {
+	f := &File{FileTOC: FileTOC{FileHeader: types.FileHeader{Magic: types.Magic64}}}
+	extras := []Symbol{
+		{Name: "-[Foo bar]", Type: types.N_UNDF, Value: 0x1f6ea1a18},
+		{Name: "_extra_import", Type: types.N_UNDF | types.N_EXT, Value: 0xfffffe0007001000},
+	}
+	nLocal, nExtdef, nUndef, symtab, _, err := f.createSymtab(0, nil, extras, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nLocal != 1 || nExtdef != 0 || nUndef != 1 {
+		t.Fatalf("symbol counts = %d/%d/%d, want 1/0/1", nLocal, nExtdef, nUndef)
+	}
+	var got [2]types.Nlist64
+	if err := binary.Read(bytes.NewReader(symtab), binary.LittleEndian, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got[0].Value != extras[0].Value {
+		t.Errorf("local extra value = %#x, want %#x", got[0].Value, extras[0].Value)
+	}
+	if got[1].Value != 0 {
+		t.Errorf("extra import value = %#x, want 0", got[1].Value)
 	}
 }
 

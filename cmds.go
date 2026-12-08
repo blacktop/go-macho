@@ -2718,8 +2718,10 @@ type LazyLoadFixup struct {
 }
 
 const (
-	lazyLoadDylibHeaderSize = 24
-	lazyLoadDylibFlagWeak   = 0x0001 // flags bit 0: weak-linked ("may be missing")
+	lazyLoadDylibHeaderSize       = 24
+	lazyLoadDylibFlagWeak         = 0x0001 // flags bit 0: weak-linked ("may be missing")
+	lazyLoadDylibFlagImageOffset  = 4      // header offset of flagImageOffset
+	lazyLoadDylibChainStartOffset = 12     // header offset of chainStartImageOffset
 )
 
 // ParseLazyLoadDylibInfo decodes an LC_LAZY_LOAD_DYLIB_INFO __LINKEDIT payload.
@@ -2738,7 +2740,7 @@ func ParseLazyLoadDylibInfo(data []byte, bo binary.ByteOrder) (*LazyLoadedDylib,
 	loadPathOffset := bo.Uint32(data[0:4])
 	flags := bo.Uint16(data[8:10])
 	pointerFormat := bo.Uint16(data[10:12])
-	chainStartImageOffset := bo.Uint32(data[12:16])
+	chainStartImageOffset := bo.Uint32(data[lazyLoadDylibChainStartOffset:])
 	symbolsCount := bo.Uint32(data[16:20])
 	symbolStringArrayOffset := bo.Uint32(data[20:24])
 
@@ -2942,13 +2944,25 @@ type LinkEditData struct {
 	types.LinkEditDataCmd
 }
 
+// trailer returns the bytes of a parsed command that follow its
+// linkedit_data_command fields. Apple-private commands such as
+// LC_SEP_UNKNOWN_2 carry a variable-length list there, which must survive a
+// rewrite of the command.
+func (l *LinkEditData) trailer() []byte {
+	fields := binary.Size(l.LinkEditDataCmd)
+	if int(l.Len) <= fields || len(l.LoadBytes) < int(l.Len) {
+		return nil
+	}
+	return l.LoadBytes[fields:l.Len]
+}
 func (l *LinkEditData) LoadSize() uint32 {
-	return uint32(binary.Size(l.LinkEditDataCmd))
+	return uint32(binary.Size(l.LinkEditDataCmd) + len(l.trailer()))
 }
 func (l *LinkEditData) Write(buf *bytes.Buffer, o binary.ByteOrder) error {
 	if err := binary.Write(buf, o, l.LinkEditDataCmd); err != nil {
 		return fmt.Errorf("failed to write %s to buffer: %v", l.Command(), err)
 	}
+	buf.Write(l.trailer())
 	return nil
 }
 func (l *LinkEditData) String() string {
