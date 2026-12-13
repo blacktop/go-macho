@@ -1106,6 +1106,64 @@ func TestExportCarriesLazyLoadDylibInfoPayloads(t *testing.T) {
 	}
 }
 
+// A cache keeps an image's __LINKEDIT far from its other segments. The export
+// moves it, and the function variants table must come from where it now is.
+func TestExportCarriesFunctionVariantsFromMovedLinkedit(t *testing.T) {
+	table := []byte{
+		1, 0, 0, 0, // one table
+		8, 0, 0, 0, // at offset 8
+		1, 0, 0, 0, // per-process
+		2, 0, 0, 0, // two entries
+		0x00, 0x10, 0, 0, 2, 0, 0, 0,
+		0x08, 0x10, 0, 0, 0, 0, 0, 0,
+	}
+	const linkeditOffset = 3 * testPage
+	const tableOffset = linkeditOffset + 0x100
+	header := types.FileHeader{Type: types.MH_DYLIB, Flags: types.DylibInCache}
+	data, _ := machOImage(t, header, 4*testPage,
+		segment64("__TEXT", 0x180000000, testPage, 0, testPage, 0),
+		segment64("__LINKEDIT", 0x18000c000, testPage, linkeditOffset, testPage, 0),
+		types.SymtabCmd{
+			LoadCmd: types.LC_SYMTAB, Len: uint32(binary.Size(types.SymtabCmd{})),
+			Symoff: linkeditOffset, Stroff: linkeditOffset,
+		},
+		types.DysymtabCmd{
+			LoadCmd: types.LC_DYSYMTAB, Len: uint32(binary.Size(types.DysymtabCmd{})),
+		},
+		types.LinkEditDataCmd{
+			LoadCmd: types.LC_FUNCTION_VARIANTS,
+			Len:     uint32(binary.Size(types.LinkEditDataCmd{})),
+			Offset:  tableOffset,
+			Size:    uint32(len(table)),
+		},
+	)
+	// What sits at the table's old offset once __LINKEDIT has moved.
+	for i := testPage; i < linkeditOffset; i++ {
+		data[i] = 0xee
+	}
+	copy(data[tableOffset:], table)
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, exported := exportAndReopen(t, f, nil)
+	variants := out.FunctionVariants()
+	if variants == nil {
+		t.Fatal("exported image has no LC_FUNCTION_VARIANTS")
+	}
+	if variants.Offset == tableOffset {
+		t.Fatalf("__LINKEDIT did not move (table still at %#x); the fixture no longer tests the move", tableOffset)
+	}
+	end := uint64(variants.Offset) + uint64(variants.Size)
+	if end > uint64(len(exported)) {
+		t.Fatalf("function variants end at %#x, past the end of the file (%#x)", end, len(exported))
+	}
+	if got := exported[variants.Offset:end]; !bytes.Equal(got, table) {
+		t.Errorf("function variants = %x, want %x", got, table)
+	}
+}
+
 func TestPointerAlignPad(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -1424,44 +1482,27 @@ func functionVariantSegMap() exportSegMap {
 	}
 }
 
-// On the non-cache path the function-variants linkedit offsets shift with the
-// segment, so optimizeLoadCommands must remap them through segMap.
+// The function-variants linkedit offsets shift with the segment for an image
+// from a file and for one from a cache alike: the rebuilt __LINKEDIT is filled
+// from the exported copy, not from the source.
 func TestOptimizeLoadCommandsRemapsFunctionVariants(t *testing.T) {
-	fv, ff := newFunctionVariantLoads(0x31000, 0x31100)
-	f := &File{FileTOC: FileTOC{Loads: loads{fv, ff}}}
+	for _, inCache := range []bool{false, true} {
+		fv, ff := newFunctionVariantLoads(0x31000, 0x31100)
+		f := &File{FileTOC: FileTOC{Loads: loads{fv, ff}}}
 
-	loads, err := f.optimizeLoadCommands(functionVariantSegMap(), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fv = loads[0].(*FunctionVariants)
-	ff = loads[1].(*FunctionVariantFixups)
-	// new = New.Start + (off - Old.Start)
-	if fv.Offset != 0x6000 {
-		t.Errorf("FunctionVariants.Offset = %#x, want 0x6000", fv.Offset)
-	}
-	if ff.Offset != 0x6100 {
-		t.Errorf("FunctionVariantFixups.Offset = %#x, want 0x6100", ff.Offset)
-	}
-}
-
-// On the in-cache path optimizeLinkedit rewrites the offsets after copying the
-// blobs into the rebuilt __LINKEDIT, so optimizeLoadCommands must leave them be.
-func TestOptimizeLoadCommandsLeavesFunctionVariantsInCache(t *testing.T) {
-	fv, ff := newFunctionVariantLoads(0x31000, 0x31100)
-	f := &File{FileTOC: FileTOC{Loads: loads{fv, ff}}}
-
-	loads, err := f.optimizeLoadCommands(functionVariantSegMap(), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fv = loads[0].(*FunctionVariants)
-	ff = loads[1].(*FunctionVariantFixups)
-	if fv.Offset != 0x31000 {
-		t.Errorf("FunctionVariants.Offset = %#x, want it unchanged (0x31000)", fv.Offset)
-	}
-	if ff.Offset != 0x6100 {
-		t.Errorf("FunctionVariantFixups.Offset = %#x, want 0x6100", ff.Offset)
+		loads, err := f.optimizeLoadCommands(functionVariantSegMap(), inCache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fv = loads[0].(*FunctionVariants)
+		ff = loads[1].(*FunctionVariantFixups)
+		// new = New.Start + (off - Old.Start)
+		if fv.Offset != 0x6000 {
+			t.Errorf("inCache=%t: FunctionVariants.Offset = %#x, want 0x6000", inCache, fv.Offset)
+		}
+		if ff.Offset != 0x6100 {
+			t.Errorf("inCache=%t: FunctionVariantFixups.Offset = %#x, want 0x6100", inCache, ff.Offset)
+		}
 	}
 }
 

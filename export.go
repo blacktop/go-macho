@@ -1170,13 +1170,11 @@ func (f *File) optimizeLoadCommands(segMap exportSegMap, inCache bool) ([]Load, 
 			newLoad := FunctionVariants{LinkEditData: LinkEditData{LinkEditDataCmd: l.(*FunctionVariants).LinkEditDataCmd}}
 			newLoads = append(newLoads, &newLoad)
 
-			if !inCache {
-				off, err := segMap.RemapLinkeditOffset(uint64(newLoad.Offset))
-				if err != nil {
-					return nil, fmt.Errorf("failed to remap offset in %s: %v", l.Command(), err)
-				}
-				newLoad.Offset = uint32(off)
+			off, err := segMap.RemapLinkeditOffset(uint64(newLoad.Offset))
+			if err != nil {
+				return nil, fmt.Errorf("failed to remap offset in %s: %v", l.Command(), err)
 			}
+			newLoad.Offset = uint32(off)
 		case types.LC_FUNCTION_VARIANT_FIXUPS:
 			newLoad := FunctionVariantFixups{LinkEditData: LinkEditData{LinkEditDataCmd: l.(*FunctionVariantFixups).LinkEditDataCmd}}
 			newLoads = append(newLoads, &newLoad)
