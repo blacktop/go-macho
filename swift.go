@@ -1502,11 +1502,12 @@ func (f *File) readProtocolConformance(r io.ReadSeeker, addr uint64) (pcd *swift
 			if (addr & 1) == 1 {
 				addr = addr &^ 1
 			}
+			pcd.TypeRef = &swift.Type{
+				Address: addr,
+				Name:    "<stripped>",
+			}
 			if bind, err := f.GetBindName(addr); err == nil {
-				pcd.TypeRef = &swift.Type{
-					Address: addr,
-					Name:    bind,
-				}
+				pcd.TypeRef.Name = bind
 			}
 		} else {
 			if bind, err := f.GetBindName(ptr); err == nil {
