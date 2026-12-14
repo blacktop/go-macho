@@ -822,6 +822,47 @@ func TestIdentitySegmentMapRejectsImagesThatNeedLayout(t *testing.T) {
 	}
 }
 
+// Cache segments sit closer together than a page. Rounding one up to a page
+// must stop where the next segment starts in memory, wherever that segment's
+// command is, and file offsets stay page aligned.
+func TestCacheAddressSegmentMapStopsAtNextSegment(t *testing.T) {
+	segment := func(name string, addr, memsz, filesz uint64) *Segment {
+		return &Segment{SegmentHeader: SegmentHeader{
+			LoadCmd: types.LC_SEGMENT_64, Name: name, Addr: addr, Memsz: memsz, Filesz: filesz,
+		}}
+	}
+	f := &File{FileTOC: FileTOC{
+		FileHeader: types.FileHeader{Magic: types.Magic64, CPU: types.CPUArm64},
+		Loads: loads{
+			segment("__TEXT", 0x180000000, 0x5000, 0x5000),
+			segment("__DATA", 0x1e00015a8, 0x800, 0x800),
+			segment("__AUTH", 0x1e0000b00, 0xaa8, 0xaa8),
+			segment("__DATA_DIRTY", 0x1e0010000, 0x6000, 0x1000),
+			segment("__BSS", 0x1e0020000, 0x10, 0),
+			segment("__EMPTY", 0x1e0020008, 0, 0),
+			segment("__LINKEDIT", 0x200000000, 0x2100, 0x2100),
+		},
+	}}
+	want := map[string]segInfo{
+		"__TEXT":       {Start: 0, End: 0x8000, VirtStart: 0x180000000, VirtEnd: 0x180008000},
+		"__DATA":       {Start: 0x8000, End: 0xc000, VirtStart: 0x1e00015a8, VirtEnd: 0x1e00055a8},
+		"__AUTH":       {Start: 0xc000, End: 0xcaa8, VirtStart: 0x1e0000b00, VirtEnd: 0x1e00015a8},
+		"__DATA_DIRTY": {Start: 0x10000, End: 0x14000, VirtStart: 0x1e0010000, VirtEnd: 0x1e0018000},
+		"__BSS":        {Start: 0x14000, End: 0x14000, VirtStart: 0x1e0020000, VirtEnd: 0x1e0024000},
+		"__EMPTY":      {Start: 0x14000, End: 0x14000, VirtStart: 0x1e0020008, VirtEnd: 0x1e0020008},
+		"__LINKEDIT":   {Start: 0x14000, End: 0x18000, VirtStart: 0x200000000, VirtEnd: 0x200004000},
+	}
+	segMap := f.createCacheAddressSegmentMap()
+	if len(segMap) != len(want) {
+		t.Fatalf("got %d segments, want %d", len(segMap), len(want))
+	}
+	for _, got := range segMap {
+		if got.New != want[got.Name] {
+			t.Errorf("%s: got %+v, want %+v", got.Name, got.New, want[got.Name])
+		}
+	}
+}
+
 // SEP apps carry an LC_SEP_UNKNOWN_2 longer than a linkedit_data_command: a
 // list of words ending in 0xffffffff. Rewriting the command must keep it.
 func TestExportKeepsVariableLengthSepCommand(t *testing.T) {

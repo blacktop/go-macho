@@ -566,12 +566,30 @@ func (f *File) clearKmodInfoCacheFields(segMap exportSegMap, exportData []byte, 
 }
 
 // createCacheAddressSegmentMap keeps every segment at its cache address and
-// only lays out the file offsets back to back.
+// only lays out the file offsets back to back. Sizes are rounded up to a page
+// but stop where the next segment starts in memory: the cache packs segments
+// closer than a page, and an overlap hides the next segment's data from
+// readers that resolve an address to the first segment containing it.
 func (f *File) createCacheAddressSegmentMap() exportSegMap {
 	pgSz := f.pageSize()
+	segs := f.Segments()
+	var starts []uint64
+	for _, seg := range segs {
+		if seg.Memsz > 0 {
+			starts = append(starts, seg.Addr)
+		}
+	}
+	slices.Sort(starts)
 	var fileMap exportSegMap
 	var newSegOffset uint64
-	for _, seg := range f.Segments() {
+	for _, seg := range segs {
+		filesz := pageAlign(seg.Filesz, pgSz)
+		memsz := pageAlign(seg.Memsz, pgSz)
+		if seg.Name != "__LINKEDIT" {
+			room := roomBeforeNextSegment(starts, seg.Addr)
+			filesz = min(filesz, max(room, seg.Filesz))
+			memsz = min(memsz, max(room, seg.Memsz))
+		}
 		fileMap = append(fileMap, segMapInfo{
 			Name: seg.Name,
 			Old: segInfo{
@@ -582,16 +600,28 @@ func (f *File) createCacheAddressSegmentMap() exportSegMap {
 			},
 			New: segInfo{
 				Start:     newSegOffset,
-				End:       newSegOffset + pageAlign(seg.Filesz, pgSz),
+				End:       newSegOffset + filesz,
 				VirtStart: seg.Addr,
-				VirtEnd:   seg.Addr + pageAlign(seg.Memsz, pgSz),
+				VirtEnd:   seg.Addr + memsz,
 			},
 			OrigMemsz:  seg.Memsz,
 			OrigFilesz: seg.Filesz,
 		})
+		// File offsets stay page aligned; the gap after a capped segment is
+		// written as zeros.
 		newSegOffset += pageAlign(seg.Filesz, pgSz)
 	}
 	return fileMap
+}
+
+// roomBeforeNextSegment returns the distance from addr to the lowest of the
+// sorted segment starts above it, or the largest uint64 when none is above.
+func roomBeforeNextSegment(starts []uint64, addr uint64) uint64 {
+	i := sort.Search(len(starts), func(i int) bool { return starts[i] > addr })
+	if i == len(starts) {
+		return math.MaxUint64
+	}
+	return starts[i] - addr
 }
 
 // createIdentitySegmentMap maps a well-formed on-disk image onto itself, so
