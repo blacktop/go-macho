@@ -57,6 +57,8 @@ type File struct {
 	objcOnce               sync.Once
 	exportAddressOnlyBinds bool // see WithAddressOnlyBinds
 
+	symsByAddr map[uint64][]*Symbol // built lazily by FindAddressSymbols
+
 	sharedCacheRelativeSelectorBaseVMAddress uint64 // objc_opt version 16
 	swiftAutoDemangle                        bool
 
@@ -3631,22 +3633,26 @@ func (f *File) FindAddressSymbols(addr uint64) ([]Symbol, error) {
 	if f.Symtab == nil {
 		return nil, &FormatError{0, "missing symbol table", nil}
 	}
-	var syms []Symbol
-	for _, sym := range f.Symtab.Syms {
-		if sym.Value == addr {
-			syms = append(syms, sym)
+	if f.symsByAddr == nil {
+		symsByAddr := make(map[uint64][]*Symbol)
+		for i := range f.Symtab.Syms {
+			sym := &f.Symtab.Syms[i]
+			symsByAddr[sym.Value] = append(symsByAddr[sym.Value], sym)
 		}
-	}
-	if f.DyldExportsTrie() != nil && f.DyldExportsTrie().Size > 0 {
-		exports, err := f.DyldExports()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get exports: %v", err)
-		}
-		for _, sym := range exports {
-			if sym.Address == addr {
-				syms = append(syms, Symbol{Name: sym.Name, Value: sym.Address})
+		if f.DyldExportsTrie() != nil && f.DyldExportsTrie().Size > 0 {
+			exports, err := f.DyldExports()
+			if err != nil {
+				return nil, fmt.Errorf("failed to get exports: %v", err)
+			}
+			for _, sym := range exports {
+				symsByAddr[sym.Address] = append(symsByAddr[sym.Address], &Symbol{Name: sym.Name, Value: sym.Address})
 			}
 		}
+		f.symsByAddr = symsByAddr
+	}
+	var syms []Symbol
+	for _, sym := range f.symsByAddr[addr] {
+		syms = append(syms, *sym)
 	}
 	if len(syms) > 0 {
 		return syms, nil
