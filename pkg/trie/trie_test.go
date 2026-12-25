@@ -173,7 +173,7 @@ func TestParseTrieReportsTruncatedChild(t *testing.T) {
 	if nodes != nil {
 		t.Errorf("failed parse returned %d nodes, want none", len(nodes))
 	}
-	if !strings.Contains(err.Error(), "recursive call") {
+	if !strings.Contains(err.Error(), "trie node at offset 0xb") {
 		t.Errorf("error %q does not name the failing child", err)
 	}
 }
@@ -301,5 +301,115 @@ func TestReadExportTruncatedFlagPayload(t *testing.T) {
 		if _, err := ReadExport(bytes.NewReader(payload), "_export", 0); err == nil {
 			t.Errorf("ReadExport(%x) succeeded, want truncation error", payload)
 		}
+	}
+}
+
+// trieNodeAt encodes a node without a terminal whose edges all have one-byte
+// child offsets.
+func trieNodeAt(edges ...any) []byte {
+	data := []byte{0, byte(len(edges) / 2)}
+	for i := 0; i < len(edges); i += 2 {
+		data = append(append(data, edges[i].(string)...), 0, byte(edges[i+1].(int)))
+	}
+	return data
+}
+
+func TestParseTrieRejectsMalformedGraph(t *testing.T) {
+	var ladder []byte // each node has two edges to the next: 2^40 paths
+	for i := 1; i <= 40; i++ {
+		// Child offsets need two bytes past 0x7f, so encode them all that way.
+		next := i * 10
+		off := []byte{byte(next)&0x7f | 0x80, byte(next >> 7)}
+		ladder = append(ladder, 0, 2, 'a', 0, off[0], off[1], 'b', 0, off[0], off[1])
+	}
+	ladder = append(ladder, 0, 0)
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"self loop", []byte{0x00, 0x01, 0x61, 0x00, 0x00}, "offset 0x0 is reached more than once"},
+		{"longer cycle", append(trieNodeAt("a", 5), trieNodeAt("b", 5)...), "offset 0x5 is reached"},
+		{"shared nodes", ladder, "is reached more than once"},
+		{"child outside trie", trieNodeAt("a", 0x40), "offset 0x40 is outside the 0x5-byte trie"},
+		{"terminal outside trie", []byte{0x7f, 0, 0}, "terminal size 0x7f"},
+		{"empty", nil, "outside the 0x0-byte trie"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes, err := ParseTrie(bytes.NewReader(tc.data))
+			if err == nil || !strings.Contains(err.Error(), tc.want) || nodes != nil {
+				t.Fatalf("nodes = %d, err = %v, want %q", len(nodes), err, tc.want)
+			}
+		})
+	}
+}
+
+func TestWalkTrie(t *testing.T) {
+	data, want := encodeTrie(t, branch(
+		trieEdge{"_a", exportAt(0x10, trieEdge{"b", exportAt(0x20)})},
+		trieEdge{"_c", branch(trieEdge{"x", exportAt(0x30)}, trieEdge{"yz", exportAt(0x40)})},
+	))
+	for _, node := range want {
+		r := bytes.NewReader(data)
+		offset, err := WalkTrie(r, node.name)
+		if err != nil || offset != node.offset {
+			t.Errorf("WalkTrie(%q) = %#x, %v, want %#x", node.name, offset, err, node.offset)
+		}
+		if pos := r.Size() - int64(r.Len()); uint64(pos) != node.offset {
+			t.Errorf("WalkTrie(%q) left the reader at %#x, want %#x", node.name, pos, node.offset)
+		}
+	}
+	for _, name := range []string{"", "_", "_b", "_c", "_cy", "_abc"} {
+		if _, err := WalkTrie(bytes.NewReader(data), name); err == nil ||
+			err.Error() != "symbol not in trie" {
+			t.Errorf("WalkTrie(%q) error = %v", name, err)
+		}
+	}
+}
+
+func TestWalkTrieRejectsMalformedGraph(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"empty-edge self loop", append(trieNodeAt("a", 5), trieNodeAt("", 5)...),
+			"offset 0x5 is reached more than once"},
+		{"child outside trie", trieNodeAt("a", 0x40), "offset 0x40 is outside"},
+		{"truncated edge", []byte{0, 1, 'a'}, "could not read trie character"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := WalkTrie(bytes.NewReader(tc.data), "ab")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestWalkTrieRejectsCycleThroughTerminal(t *testing.T) {
+	// The node at 5 is an export whose edge "b" leads back to itself.
+	terminalLoop := []byte{0x00, 0x01, 0x61, 0x00, 0x05, 0x02, 0x00, 0x01, 0x01, 0x62, 0x00, 0x05}
+	rootLoop := append(trieNodeAt("a", 5), trieNodeAt("b", 0)...)
+	for _, tc := range []struct {
+		name, symbol string
+		data         []byte
+		offset       uint64
+		want         string // the error, or empty for an export at offset
+	}{
+		{"before the loop", "a", terminalLoop, 6, ""},
+		{"once around", "ab", terminalLoop, 5, "offset 0x5 is reached more than once"},
+		{"twice around", "abb", terminalLoop, 5, "offset 0x5 is reached more than once"},
+		{"root", "ab", rootLoop, 0, "offset 0x0 is reached more than once"},
+		{"root, more to match", "aba", rootLoop, 0, "offset 0x0 is reached more than once"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			offset, err := WalkTrie(bytes.NewReader(tc.data), tc.symbol)
+			if offset != tc.offset || (err == nil) != (tc.want == "") ||
+				err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("offset = %#x, err = %v, want %#x, %q", offset, err, tc.offset, tc.want)
+			}
+		})
 	}
 }

@@ -698,8 +698,6 @@ func sha256SpecialSlots(dirs []ctypes.CodeDirectory) []ctypes.SpecialSlot {
 }
 
 func (f *File) CodeSign(config *codesign.Config) error {
-	var cs *CodeSignature
-
 	config.InitSlotHashes() // initialize slot hashes with default empty slot hashes
 
 	config.IsMain = f.Type == types.MH_EXECUTE
@@ -725,70 +723,103 @@ func (f *File) CodeSign(config *codesign.Config) error {
 		config.SlotHashes.ResourceDir = config.ResourceDirSlotHash
 	}
 
-	if cs = f.CodeSignature(); cs != nil { // existing code signature
-		// import settings from existing code signature
-		if len(cs.CodeDirectories) > 0 {
-			if config.ID == "" {
-				config.ID = cs.CodeDirectories[0].ID
-			}
-			if config.TeamID == "" {
-				config.TeamID = cs.CodeDirectories[0].TeamID
-			}
-			if config.Flags == ctypes.ADHOC {
-				config.Flags &= ^ctypes.LINKER_SIGNED // remove linker signed flag TODO: should I do this?
-			}
-			if config.Entitlements == nil {
-				config.Entitlements = []byte(cs.Entitlements)
-			}
-			if config.EntitlementsDER == nil {
-				config.EntitlementsDER = []byte(cs.EntitlementsDER)
-			}
-			if config.SpecialSlots == nil {
-				config.SpecialSlots = sha256SpecialSlots(cs.CodeDirectories)
-			}
-			if config.RuntimeVersion == 0 {
-				if cs.CodeDirectories[0].Header.Runtime != 0 {
-					config.RuntimeVersion = cs.CodeDirectories[0].Header.Runtime
-				} else if bvs := f.BuildVersions(); len(bvs) > 0 {
-					config.RuntimeVersion = bvs[0].Sdk
-				} else if vm := f.VersionMin(); vm != nil {
-					config.RuntimeVersion = vm.Sdk
-				}
-			}
+	cs := f.CodeSignature()
+	if cs != nil {
+		f.importSignatureSettings(cs, config)
+	} else {
+		var err error
+		if cs, err = f.addCodeSignature(linkedit, config); err != nil {
+			return err
 		}
-	} else { // create NEW code signature
-		if config.ID == "" {
-			return fmt.Errorf("you must supply an ID")
-		}
-		// infer runtime version from build or min version load commands if necessary
-		if config.Flags&ctypes.RUNTIME != 0 {
-			if config.RuntimeVersion == 0 {
-				if bvs := f.BuildVersions(); len(bvs) > 0 {
-					config.RuntimeVersion = bvs[0].Sdk
-				} else if vm := f.VersionMin(); vm != nil {
-					config.RuntimeVersion = vm.Sdk
-				}
-			}
-		} else {
-			config.RuntimeVersion = 0
-		}
-		cs = &CodeSignature{
-			CodeSignatureCmd: types.CodeSignatureCmd{
-				LoadCmd: types.LC_CODE_SIGNATURE,
-				Len:     uint32(binary.Size(types.CodeSignatureCmd{})),
-			},
-		}
-		cs.Offset = pointerAlign(uint32(linkedit.Offset + linkedit.Filesz))
-		// add NEW codesignature load command
-		f.AddLoad(cs)
-		// refresh
-		cs = f.CodeSignature()
 	}
+	return f.writeCodeSignature(cs, linkedit, config)
+}
 
+// importSignatureSettings fills the settings that config leaves unset from the
+// existing code signature.
+func (f *File) importSignatureSettings(cs *CodeSignature, config *codesign.Config) {
+	if len(cs.CodeDirectories) == 0 {
+		return
+	}
+	cd := &cs.CodeDirectories[0]
+	if config.ID == "" {
+		config.ID = cd.ID
+	}
+	if config.TeamID == "" {
+		config.TeamID = cd.TeamID
+	}
+	if config.RuntimeVersion == 0 {
+		config.RuntimeVersion = cd.Header.Runtime
+	}
+	if config.RuntimeVersion == 0 {
+		config.RuntimeVersion = f.sdkVersion()
+	}
+	importSignedContents(cs, config)
+}
+
+// importSignedContents fills the entitlements and special slots that config
+// leaves unset from the existing code signature.
+func importSignedContents(cs *CodeSignature, config *codesign.Config) {
+	if config.Entitlements == nil {
+		config.Entitlements = []byte(cs.Entitlements)
+	}
+	if config.EntitlementsDER == nil {
+		config.EntitlementsDER = []byte(cs.EntitlementsDER)
+	}
+	if config.SpecialSlots == nil {
+		config.SpecialSlots = sha256SpecialSlots(cs.CodeDirectories)
+	}
+}
+
+// addCodeSignature adds the load command of a new code signature that follows
+// the data of linkedit.
+func (f *File) addCodeSignature(
+	linkedit *Segment, config *codesign.Config,
+) (*CodeSignature, error) {
+	if config.ID == "" {
+		return nil, fmt.Errorf("you must supply an ID")
+	}
+	if config.Flags&ctypes.RUNTIME == 0 {
+		config.RuntimeVersion = 0
+	} else if config.RuntimeVersion == 0 {
+		config.RuntimeVersion = f.sdkVersion()
+	}
+	cs := &CodeSignature{
+		CodeSignatureCmd: types.CodeSignatureCmd{
+			LoadCmd: types.LC_CODE_SIGNATURE,
+			Len:     uint32(binary.Size(types.CodeSignatureCmd{})),
+		},
+	}
+	cs.Offset = pointerAlign(uint32(linkedit.Offset + linkedit.Filesz))
+	f.AddLoad(cs)
+	return f.CodeSignature(), nil
+}
+
+// sdkVersion returns the SDK version of the build or minimum version load
+// command, or 0 if there is neither.
+func (f *File) sdkVersion() types.Version {
+	if bvs := f.BuildVersions(); len(bvs) > 0 {
+		return bvs[0].Sdk
+	}
+	if vm := f.VersionMin(); vm != nil {
+		return vm.Sdk
+	}
+	return 0
+}
+
+// writeCodeSignature signs the file and rebuilds the __LINKEDIT data with the
+// new signature at cs.Offset.
+func (f *File) writeCodeSignature(
+	cs *CodeSignature, linkedit *Segment, config *codesign.Config,
+) error {
+	if uint64(cs.Offset) < linkedit.Offset {
+		return fmt.Errorf("code signature offset %#x is before the __LINKEDIT offset %#x",
+			cs.Offset, linkedit.Offset)
+	}
 	config.CodeSize = uint64(cs.Offset)
 
-	// cache __LINKEDIT data (up to but not including any existing code signature) for saving later.
-	// if the actual data doesn't go up to a page boundary (because we're adding a new signature), pad it with zeroes
+	// Cache the __LINKEDIT data before any existing code signature for saving
+	// later, padded with zeroes up to the start of a new signature.
 	ledata := make([]byte, uint64(cs.Offset)-linkedit.Offset)
 	size := min(uint64(len(ledata)), linkedit.Filesz)
 	if n, err := f.cr.ReadAtAddr(ledata[:size], linkedit.Addr); err != nil {
@@ -797,25 +828,16 @@ func (f *File) CodeSign(config *codesign.Config) error {
 	f.ledata = bytes.NewBuffer(ledata)
 
 	// update __LINKEDIT segment sizes
-	linkedit.Filesz = pageAlign(uint64(len(ledata))+codesign.EstimateCodeSignatureSize(config), f.pageSize())
+	newSize := uint64(len(ledata)) + codesign.EstimateCodeSignatureSize(config)
+	linkedit.Filesz = pageAlign(newSize, f.pageSize())
 	linkedit.Memsz = pageAlign(linkedit.Filesz, f.pageSize())
 	// update LC_CODE_SIGNATURE size
 	cs.Size = uint32((linkedit.Offset + linkedit.Filesz) - uint64(cs.Offset))
 
-	// read data to be signed; pad to beginning of code signature if necessary (in case we added a signature to a not-page-aligned-size file)
-	data := make([]byte, cs.Offset)
-	if _, err := f.ReadAt(data[:linkedit.Offset+size], 0); err != nil {
-		return fmt.Errorf("failed to read codesign data: %v", err)
+	data, err := f.signedData(cs.Offset, linkedit.Offset+size)
+	if err != nil {
+		return err
 	}
-	// write modified file header and load commands (including __LINKEDIT and CodeSignature), since they are covered by hashes
-	var buf bytes.Buffer
-	if err := f.FileHeader.Write(&buf, f.ByteOrder); err != nil {
-		return fmt.Errorf("failed to write updated header: %v", err)
-	}
-	if err := f.writeLoadCommands(&buf, f.Loads); err != nil {
-		return fmt.Errorf("failed to write updated load commands: %v", err)
-	}
-	copy(data, buf.Bytes())
 
 	// sign data and add it to the new LINKEDIT segment
 	csdata, err := codesign.Sign(bytes.NewReader(data), config)
@@ -828,13 +850,31 @@ func (f *File) CodeSign(config *codesign.Config) error {
 
 	if linkedit.Filesz < uint64(f.ledata.Len()) {
 		return fmt.Errorf("new linkedit data is larger than expected")
-	} else if linkedit.Filesz > uint64(f.ledata.Len()) { // pad with zeros
-		if _, err := f.ledata.Write(make([]byte, linkedit.Filesz-uint64(f.ledata.Len()))); err != nil {
-			return fmt.Errorf("failed to write linkedit segment padding: %v", err)
-		}
 	}
-
+	padding := linkedit.Filesz - uint64(f.ledata.Len())
+	if _, err := f.ledata.Write(make([]byte, padding)); err != nil {
+		return fmt.Errorf("failed to write linkedit segment padding: %v", err)
+	}
 	return nil
+}
+
+// signedData returns the size bytes that the signature covers: the first used
+// bytes of the file, zero padding, and in place of the old header the modified
+// one with its load commands.
+func (f *File) signedData(size uint32, used uint64) ([]byte, error) {
+	data := make([]byte, size)
+	if _, err := f.ReadAt(data[:used], 0); err != nil {
+		return nil, fmt.Errorf("failed to read codesign data: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := f.FileHeader.Write(&buf, f.ByteOrder); err != nil {
+		return nil, fmt.Errorf("failed to write updated header: %v", err)
+	}
+	if err := f.writeLoadCommands(&buf, f.Loads); err != nil {
+		return nil, fmt.Errorf("failed to write updated load commands: %v", err)
+	}
+	copy(data, buf.Bytes())
+	return data, nil
 }
 
 func (f *File) Save(outpath string) error {

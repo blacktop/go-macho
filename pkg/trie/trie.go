@@ -2,7 +2,6 @@ package trie
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -247,163 +246,200 @@ func ParseTrieExports(r *bytes.Reader, loadAddress uint64) ([]TrieExport, error)
 	return exports, nil
 }
 
+// ParseTrie returns the terminal nodes of the export trie in r, a node's own
+// terminal before its children's. A node reached twice (a cycle or a shared
+// node) or a child offset outside the trie is an error.
 func ParseTrie(r *bytes.Reader) ([]Node, error) {
-	data := make([]byte, 0, 32768)
-	var output []Node
-	if err := parseTrie(r, 0, data, &output); err != nil {
+	p := trieParser{
+		r:       r,
+		visited: make([]uint64, (r.Size()+63)/64),
+		name:    make([]byte, 0, 32768),
+	}
+	if err := p.enter(0); err != nil {
 		return nil, err
 	}
-	return output, nil
+	for len(p.stack) > 0 {
+		top := &p.stack[len(p.stack)-1]
+		if top.children == 0 {
+			p.stack = p.stack[:len(p.stack)-1]
+			continue
+		}
+		child, err := p.nextEdge(top)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.enter(child); err != nil {
+			return nil, err
+		}
+	}
+	return p.output, nil
 }
 
-// parseTrie appends the terminal nodes of the subtrie at pos to output: the
-// node's own terminal first, then each child's subtrie in edge order.
-func parseTrie(r *bytes.Reader, pos uint64, cummulativeString []byte, output *[]Node) error {
+// trieParser walks a trie depth first with an explicit stack, so that the
+// depth of the input cannot exhaust the goroutine stack.
+type trieParser struct {
+	r       *bytes.Reader
+	visited []uint64 // bitset of node offsets
+	name    []byte   // edge labels from the root to the current node
+	stack   []trieFrame
+	output  []Node
+}
 
-	r.Seek(int64(pos), io.SeekStart)
+// trieFrame is a node whose edges are still being read.
+type trieFrame struct {
+	next     int64 // offset of the next unread edge
+	children byte  // number of unread edges
+	nameLen  int   // length of the node's own name
+}
 
-	terminalSize, err := ReadUleb128(r)
+// enter records the node at offset, named by p.name, and pushes its edges.
+func (p *trieParser) enter(offset uint64) error {
+	terminalSize, err := readTerminalSize(p.r, offset)
 	if err != nil {
-		return fmt.Errorf("could not parse ULEB128 terminalSize value: %v", err)
+		return err
 	}
+	word, bit := &p.visited[offset/64], uint64(1)<<(offset%64)
+	if *word&bit != 0 {
+		return fmt.Errorf("trie node at offset %#x is reached more than once", offset)
+	}
+	*word |= bit
 
 	if terminalSize != 0 {
-		off, err := r.Seek(0, io.SeekCurrent)
-		if err != nil {
-			return fmt.Errorf("could not get current offset: %v", err)
-		}
-		*output = append(*output, Node{
-			Offset: uint64(off),
-			Data:   append([]byte{}, cummulativeString...),
+		p.output = append(p.output, Node{
+			Offset: uint64(p.r.Size()) - uint64(p.r.Len()),
+			Data:   append([]byte{}, p.name...),
 		})
 	}
 
-	r.Seek(int64(pos+terminalSize+1), io.SeekStart)
-
-	childrenRemaining, err := r.ReadByte()
+	children := int64(offset + terminalSize + 1)
+	p.r.Seek(children, io.SeekStart)
+	count, err := p.r.ReadByte()
 	if err != nil {
-		return fmt.Errorf("could not read childrenRemaining value: %v", err)
+		return fmt.Errorf("could not read child count of trie node at offset %#x: %v", offset, err)
 	}
-
-	for i := 0; i < int(childrenRemaining); i++ {
-		tmp := make([]byte, 0, 100)
-		for {
-			s, err := r.ReadByte()
-			if err == io.EOF {
-				break
-			}
-			if s == '\x00' {
-				break
-			}
-			tmp = append(tmp, s)
-		}
-
-		childNodeOffset, err := ReadUleb128(r)
-		if err != nil {
-			return fmt.Errorf("could not parse ULEB128 childNodeOffset value: %v", err)
-		}
-
-		curr, _ := r.Seek(0, io.SeekCurrent)
-
-		if err := parseTrie(r, childNodeOffset, append(cummulativeString, tmp...), output); err != nil {
-			return fmt.Errorf("could not parse trie (recursive call): %v", err)
-		}
-
-		r.Seek(curr, io.SeekStart) // reset the reader
-	}
-
+	p.stack = append(p.stack, trieFrame{
+		next: children + 1, children: count, nameLen: len(p.name),
+	})
 	return nil
 }
 
-func WalkTrie(r *bytes.Reader, symbol string) (uint64, error) {
+// nextEdge appends the label of the frame's next edge to the frame's name and
+// returns the offset of the edge's child.
+func (p *trieParser) nextEdge(frame *trieFrame) (uint64, error) {
+	p.r.Seek(frame.next, io.SeekStart)
+	p.name = p.name[:frame.nameLen]
+	for {
+		c, err := p.r.ReadByte()
+		if err != nil {
+			return 0, fmt.Errorf("could not read trie edge at offset %#x: %v", frame.next, err)
+		}
+		if c == '\x00' {
+			break
+		}
+		p.name = append(p.name, c)
+	}
+	child, err := ReadUleb128(p.r)
+	if err != nil {
+		return 0, fmt.Errorf("could not parse ULEB128 childNodeOffset value: %v", err)
+	}
+	frame.next = p.r.Size() - int64(p.r.Len())
+	frame.children--
+	return child, nil
+}
 
-	var strIndex int
-	var offset, nodeOffset uint64
+// readTerminalSize reads the terminal size of the node at offset, leaving r at
+// the node's terminal payload.
+func readTerminalSize(r *bytes.Reader, offset uint64) (uint64, error) {
+	size := uint64(r.Size())
+	if offset >= size {
+		return 0, fmt.Errorf("trie node offset %#x is outside the %#x-byte trie", offset, size)
+	}
+	r.Seek(int64(offset), io.SeekStart)
+	terminalSize, err := ReadUleb128(r)
+	if err != nil {
+		return 0, fmt.Errorf("could not parse ULEB128 terminalSize value: %v", err)
+	}
+	if terminalSize >= size-offset {
+		return 0, fmt.Errorf(
+			"terminal size %#x of trie node at offset %#x exceeds the %#x-byte trie",
+			terminalSize, offset, size)
+	}
+	return terminalSize, nil
+}
+
+// WalkTrie finds symbol in the trie in r, leaving r at its export payload and
+// returning the payload's offset. A lookup that reaches a node twice is an error.
+func WalkTrie(r *bytes.Reader, symbol string) (uint64, error) {
+	var offset uint64
+	rest := symbol
+	visited := make(map[uint64]struct{})
 
 	for {
-		r.Seek(int64(offset), io.SeekStart)
+		if _, ok := visited[offset]; ok {
+			return offset, fmt.Errorf("trie node at offset %#x is reached more than once", offset)
+		}
+		visited[offset] = struct{}{}
 
-		terminalSize, err := binary.ReadUvarint(r)
+		terminalSize, err := readTerminalSize(r, offset)
 		if err != nil {
-			return 0, fmt.Errorf("failed to read terminalSize value: %v", err)
+			return 0, err
 		}
-
-		r.Seek(int64(offset+1), io.SeekStart)
-
-		if terminalSize > 127 {
-			r.Seek(int64(offset), io.SeekStart)
-
-			terminalSize, err = ReadUleb128(r)
-			if err != nil {
-				return 0, fmt.Errorf("could not parse ULEB128 terminalSize value: %v", err)
-			}
-		}
-
-		if int(strIndex) == len(symbol) && (terminalSize != 0) {
-			// skip over zero terminator
+		if rest == "" && terminalSize != 0 {
 			r.Seek(int64(offset+1), io.SeekStart)
 			return offset + 1, nil
 		}
 
 		r.Seek(int64(offset+terminalSize+1), io.SeekStart)
-
-		childrenRemaining, err := r.ReadByte()
-		if err == io.EOF {
-			break
+		child, label, matched, err := findTrieEdge(r, rest)
+		if err != nil {
+			return 0, err
 		}
-
-		nodeOffset = 0
-
-		for i := childrenRemaining; i > 0; i-- {
-			searchStrIndex := strIndex
-			wrongEdge := false
-
-			for {
-				c, err := r.ReadByte()
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					return 0, fmt.Errorf("could not read trie character: %v", err)
-				}
-				if c == '\x00' {
-					break
-				}
-				if !wrongEdge {
-					if searchStrIndex != len(symbol) && c != symbol[searchStrIndex] {
-						wrongEdge = true
-					}
-					searchStrIndex++
-					if searchStrIndex > len(symbol) {
-						return offset, fmt.Errorf("symbol not in trie")
-					}
-				}
-			}
-
-			if wrongEdge { // advance to next child
-				// skip over last byte of uleb128
-				_, err = ReadUleb128(r)
-				if err != nil {
-					return 0, fmt.Errorf("failed to skip ULEB128 value: %v", err)
-				}
-			} else { // the symbol so far matches this edge (child)
-				// so advance to the child's node
-				nodeOffset, err = ReadUleb128(r)
-				if err != nil {
-					return 0, fmt.Errorf("failed to read ULEB128 nodeOffset value: %v", err)
-				}
-
-				strIndex = searchStrIndex
-				break
-			}
+		if !matched {
+			return offset, fmt.Errorf("symbol not in trie")
 		}
+		offset, rest = child, rest[label:]
+	}
+}
 
-		if nodeOffset != 0 {
-			offset = nodeOffset
-		} else {
-			break
+// findTrieEdge reads a node's edges from its child count at r and returns the
+// child offset and label length of the first edge whose label starts name, if
+// any edge matches.
+func findTrieEdge(
+	r *bytes.Reader, name string,
+) (child uint64, label int, matched bool, err error) {
+	count, err := r.ReadByte()
+	if err != nil {
+		return 0, 0, false, nil // a node cut off before its child count has no edges
+	}
+	for ; count > 0; count-- {
+		label, matches, err := matchTrieLabel(r, name)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		child, err := ReadUleb128(r)
+		if err != nil {
+			return 0, 0, false, fmt.Errorf("failed to read ULEB128 nodeOffset value: %v", err)
+		}
+		if matches {
+			return child, label, true, nil
 		}
 	}
+	return 0, 0, false, nil
+}
 
-	return offset, fmt.Errorf("symbol not in trie")
+// matchTrieLabel reads an edge label and reports its length and whether name
+// starts with it.
+func matchTrieLabel(r *bytes.Reader, name string) (length int, matches bool, err error) {
+	matches = true
+	for {
+		c, err := r.ReadByte()
+		if err != nil {
+			return 0, false, fmt.Errorf("could not read trie character: %v", err)
+		}
+		if c == '\x00' {
+			return length, matches, nil
+		}
+		matches = matches && length < len(name) && name[length] == c
+		length++
+	}
 }

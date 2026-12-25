@@ -191,100 +191,84 @@ func getMethodWithArgs(method, returnType string, args []string) string {
 	return fmt.Sprintf("(%s)%s;", returnType, method)
 }
 
-func getPropertyType(attrs string) (typ string) {
-	if strings.HasPrefix(attrs, propertyType) {
-		var attr string
-		var typParts []string
-		parts := strings.Split(attrs, ",")
-		for i := len(parts) - 1; i >= 0; i-- {
-			sub := parts[i]
-			switch string(sub[0]) {
-			case propertyReadOnly:
-			case propertyBycopy:
-			case propertyByref:
-			case propertyDynamic:
-			case propertyGetter:
-			case propertySetter:
-			case propertyIVar:
-			case propertyWeak:
-			case propertyStrong:
-			case propertyAtomic:
-			case propertyNonAtomic:
-			case propertyOptional:
-			case propertyType:
-				typParts = append([]string{strings.TrimPrefix(sub, propertyType)}, typParts...)
-				attr = strings.Join(typParts, ",")
-			default:
-				typParts = append([]string{sub}, typParts...)
-			}
-		}
-		if strings.HasPrefix(attr, "@\"") {
-			typ = strings.Trim(attr, "@\"")
-			typ = strings.ReplaceAll(typ, "><", ", ")
-			if strings.HasPrefix(typ, "<") {
-				typ = "id " + typ + " "
-			} else {
-				typ += " *"
-			}
-		} else {
-			typ = decodeType(attr) + " "
-		}
-	} else {
-		typ = "?"
+func getPropertyType(attrs string) string {
+	if !strings.HasPrefix(attrs, propertyType) {
+		return "?"
 	}
-	return typ
+	attr, _ := splitPropertyType(attrs)
+	if !strings.HasPrefix(attr, "@\"") {
+		return decodeType(attr) + " "
+	}
+	typ := strings.Trim(attr, "@\"")
+	typ = strings.ReplaceAll(typ, "><", ", ")
+	if strings.HasPrefix(typ, "<") {
+		return "id " + typ + " "
+	}
+	return typ + " *"
+}
+
+// propertyKeywords are the @property keywords of the attributes without a value.
+// The @dynamic directive is not one: it must never appear inside @interface and
+// @protocol blocks, only in @implementation blocks.
+var propertyKeywords = map[string]string{
+	propertyReadOnly:  "readonly",
+	propertyNonAtomic: "nonatomic",
+	propertyAtomic:    "atomic",
+	propertyBycopy:    "copy",
+	propertyByref:     "retain",
+	propertyWeak:      "weak",
+	propertyStrong:    "collectable",
 }
 
 func getPropertyAttributeTypes(attrs string) (string, bool) {
-	// var ivarStr string
-	var attrsStr string
 	var attrsList []string
-
 	isOptional := false
 
-	for _, attr := range strings.Split(attrs, ",") {
-		if strings.HasPrefix(attr, propertyIVar) {
-			// found ivar name
-			// ivarStr = strings.TrimPrefix(attr, propertyIVar)
+	// TODO: handle the following cases
+	// @property struct YorkshireTeaStruct structDefault;
+	//   ==> T{YorkshireTeaStruct="pot"i"lady"c},VstructDefault
+	// @property int (*functionPointerDefault)(char *);
+	//   ==> T^?,VfunctionPointerDefault
+	_, rest := splitPropertyType(attrs)
+	for _, attr := range strings.Split(rest, ",") {
+		if attr == "" {
 			continue
 		}
-		// TODO: handle the following cases
-		// @property struct YorkshireTeaStruct structDefault; ==> T{YorkshireTeaStruct="pot"i"lady"c},VstructDefault
-		// @property int (*functionPointerDefault)(char *);   ==> T^?,VfunctionPointerDefault
-		switch attr {
+		switch attr[:1] {
 		case propertyGetter:
-			attr = strings.TrimPrefix(attr, propertyGetter)
-			attrsList = append(attrsList, fmt.Sprintf("getter=%s", attr))
+			attrsList = append(attrsList, "getter="+attr[1:])
 		case propertySetter:
-			attr = strings.TrimPrefix(attr, propertySetter)
-			attrsList = append(attrsList, fmt.Sprintf("setter=%s", attr))
-		case propertyReadOnly:
-			attrsList = append(attrsList, "readonly")
-		case propertyNonAtomic:
-			attrsList = append(attrsList, "nonatomic")
-		case propertyAtomic:
-			attrsList = append(attrsList, "atomic")
-		case propertyBycopy:
-			attrsList = append(attrsList, "copy")
-		case propertyByref:
-			attrsList = append(attrsList, "retain")
-		case propertyWeak:
-			attrsList = append(attrsList, "weak")
-		case propertyDynamic:
-			// omit the @dynamic directive because it must never appear inside
-			// @interface and @protocol blocks, only in @implementation blocks
-		case propertyStrong:
-			attrsList = append(attrsList, "collectable")
+			attrsList = append(attrsList, "setter="+attr[1:])
 		case propertyOptional:
 			isOptional = true
+		default:
+			if keyword, ok := propertyKeywords[attr]; ok {
+				attrsList = append(attrsList, keyword)
+			}
 		}
 	}
 
-	if len(attrsList) > 0 {
-		attrsStr = fmt.Sprintf("(%s) ", strings.Join(attrsList, ", "))
+	if len(attrsList) == 0 {
+		return "", isOptional
 	}
+	return fmt.Sprintf("(%s) ", strings.Join(attrsList, ", ")), isOptional
+}
 
-	return attrsStr, isOptional
+// splitPropertyType splits a property's attributes into its type encoding, which
+// can itself contain commas, as in T{pair<A,Get>=ii},N, and the rest. Only the
+// type has brackets and quotes, so it ends at the first comma after the last one.
+// C++ names can leave the brackets unbalanced, as in T{Less<int, &operator<>=i},N.
+func splitPropertyType(attrs string) (typ, rest string) {
+	enc, ok := strings.CutPrefix(attrs, propertyType)
+	if !ok {
+		return "", attrs
+	}
+	end := strings.LastIndexAny(enc, "]})>\"") + 1
+	comma := strings.IndexByte(enc[end:], ',')
+	if comma < 0 {
+		return enc, ""
+	}
+	return enc[:end+comma], enc[end+comma:]
 }
 
 func getIVarType(ivType string) string {

@@ -597,14 +597,9 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 			}
 			if f.Symtab == nil {
 				return nil, &FormatError{offset, "dynamic symbol table seen before any ordinary symbol table", nil}
-			} else if hdr.Iundefsym > uint32(len(f.Symtab.Syms)) {
-				return nil, &FormatError{offset, fmt.Sprintf(
-					"undefined symbols index in dynamic symbol table command is greater than symbol table length (%d > %d)",
-					hdr.Iundefsym, len(f.Symtab.Syms)), nil}
-			} else if hdr.Iundefsym+hdr.Nundefsym > uint32(len(f.Symtab.Syms)) {
-				return nil, &FormatError{offset, fmt.Sprintf(
-					"number of undefined symbols after index in dynamic symbol table command is greater than symbol table length (%d > %d)",
-					hdr.Iundefsym+hdr.Nundefsym, len(f.Symtab.Syms)), nil}
+			}
+			if _, err := undefinedSymbols(f.Symtab.Syms, &hdr); err != nil {
+				return nil, &FormatError{offset, err.Error(), nil}
 			}
 			dat, err := saferio.ReadDataAt(f.cr, uint64(hdr.Nindirectsyms)*4, int64(hdr.Indirectsymoff))
 			if err != nil {
@@ -2454,25 +2449,44 @@ func (f *File) FileSets() []*FilesetEntry {
 	return fsets
 }
 
-// GetFileSetFileByName returns the Fileset MachO for a given name.
+// GetFileSetFileByName returns the Fileset MachO for a given name: the entry
+// with that ID or, if there is none, the first whose ID ends with name.
 func (f *File) GetFileSetFileByName(name string) (*File, error) {
-	for _, l := range f.Loads {
-		if fs, ok := l.(*FilesetEntry); ok {
-			if strings.EqualFold(fs.EntryID, name) || strings.HasSuffix(strings.ToLower(fs.EntryID), strings.ToLower(name)) {
-				return NewFile(io.NewSectionReader(f.sr, int64(fs.FileOffset), 1<<63-1), FileConfig{
-					Offset:        int64(fs.FileOffset),
-					SectionReader: f.sr,
-					CacheReader:   f.cr,
-					VMAddrConverter: types.VMAddrConverter{
-						Converter:    f.convertToVMAddr,
-						VMAddr2Offet: f.GetOffset,
-						Offet2VMAddr: f.GetVMAddress,
-					},
-				})
-			}
+	fs := f.findFilesetEntry(name)
+	if fs == nil {
+		return nil, fmt.Errorf("fileset does NOT contain %s", name)
+	}
+	return NewFile(io.NewSectionReader(f.sr, int64(fs.FileOffset), 1<<63-1), FileConfig{
+		Offset:        int64(fs.FileOffset),
+		SectionReader: f.sr,
+		CacheReader:   f.cr,
+		VMAddrConverter: types.VMAddrConverter{
+			Converter:    f.convertToVMAddr,
+			VMAddr2Offet: f.GetOffset,
+			Offet2VMAddr: f.GetVMAddress,
+		},
+	})
+}
+
+// findFilesetEntry prefers an exact ID, then one that differs only in case,
+// then a case-insensitive suffix match. It returns nil if nothing matches.
+func (f *File) findFilesetEntry(name string) *FilesetEntry {
+	var folded, suffixed *FilesetEntry
+	suffix := strings.ToLower(name)
+	for _, fs := range f.FileSets() {
+		switch {
+		case fs.EntryID == name:
+			return fs
+		case folded == nil && strings.EqualFold(fs.EntryID, name):
+			folded = fs
+		case suffixed == nil && strings.HasSuffix(strings.ToLower(fs.EntryID), suffix):
+			suffixed = fs
 		}
 	}
-	return nil, fmt.Errorf("fileset does NOT contain %s", name)
+	if folded != nil {
+		return folded
+	}
+	return suffixed
 }
 
 // DataInCode returns the LC_DATA_IN_CODE, or nil if none exists.
@@ -3388,78 +3402,40 @@ func (f *File) GetBindInfo() (types.Binds, error) {
 	if f.binds != nil {
 		return f.binds, nil
 	}
-	if dinfo := f.DyldInfo(); dinfo != nil {
-		if dinfo.BindSize > 0 {
-			dat := make([]byte, dinfo.BindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.BindOff)); err != nil {
-				return nil, fmt.Errorf("failed to read bind info: %v", err)
-			}
-			bs, err := f.parseBinds(bytes.NewReader(dat), types.BIND_KIND)
-			if err != nil {
-				return nil, err
-			}
-			f.binds = append(f.binds, bs...)
+	dinfo := f.DyldInfo()
+	if dinfo == nil {
+		only := f.DyldInfoOnly()
+		if only == nil {
+			return nil, ErrMachODyldInfoNotFound
 		}
-		if dinfo.WeakBindSize > 0 {
-			dat := make([]byte, dinfo.WeakBindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.WeakBindOff)); err != nil {
-				return nil, fmt.Errorf("failed to read weak bind info: %v", err)
-			}
-			bs, err := f.parseBinds(bytes.NewReader(dat), types.WEAK_KIND)
-			if err != nil {
-				return nil, err
-			}
-			f.binds = append(f.binds, bs...)
-		}
-		if dinfo.LazyBindSize > 0 {
-			dat := make([]byte, dinfo.LazyBindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.LazyBindOff)); err != nil {
-				return nil, fmt.Errorf("failed to read lazy bind info: %v", err)
-			}
-			bs, err := f.parseBinds(bytes.NewReader(dat), types.LAZY_KIND)
-			if err != nil {
-				return nil, err
-			}
-			f.binds = append(f.binds, bs...)
-		}
-	} else if dinfo := f.DyldInfoOnly(); dinfo != nil {
-		if dinfo.BindSize > 0 {
-			dat := make([]byte, dinfo.BindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.BindOff)); err != nil {
-				return nil, fmt.Errorf("failed to read bind info: %v", err)
-			}
-			bs, err := f.parseBinds(bytes.NewReader(dat), types.BIND_KIND)
-			if err != nil {
-				return nil, err
-			}
-			f.binds = append(f.binds, bs...)
-		}
-		if dinfo.WeakBindSize > 0 {
-			dat := make([]byte, dinfo.WeakBindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.WeakBindOff)); err != nil {
-				return nil, fmt.Errorf("failed to read weak bind info: %v", err)
-			}
-			bs, err := f.parseBinds(bytes.NewReader(dat), types.WEAK_KIND)
-			if err != nil {
-				return nil, err
-			}
-			f.binds = append(f.binds, bs...)
-		}
-		if dinfo.LazyBindSize > 0 {
-			dat := make([]byte, dinfo.LazyBindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.LazyBindOff)); err != nil {
-				return nil, fmt.Errorf("failed to read lazy bind info: %v", err)
-			}
-			bs, err := f.parseBinds(bytes.NewReader(dat), types.LAZY_KIND)
-			if err != nil {
-				return nil, err
-			}
-			f.binds = append(f.binds, bs...)
-		}
-	} else {
-		return nil, ErrMachODyldInfoNotFound
+		dinfo = &only.DyldInfo
 	}
 
+	var binds types.Binds
+	for _, list := range []struct {
+		name      string
+		off, size uint32
+		kind      types.BindKind
+	}{
+		{"bind", dinfo.BindOff, dinfo.BindSize, types.BIND_KIND},
+		{"weak bind", dinfo.WeakBindOff, dinfo.WeakBindSize, types.WEAK_KIND},
+		{"lazy bind", dinfo.LazyBindOff, dinfo.LazyBindSize, types.LAZY_KIND},
+	} {
+		if list.size == 0 {
+			continue
+		}
+		dat := make([]byte, list.size)
+		if _, err := f.cr.ReadAt(dat, int64(list.off)); err != nil {
+			return nil, fmt.Errorf("failed to read %s info: %v", list.name, err)
+		}
+		bs, err := f.parseBinds(bytes.NewReader(dat), list.kind)
+		if err != nil {
+			return nil, err
+		}
+		binds = append(binds, bs...)
+	}
+
+	f.binds = binds // cached only if every list was read
 	return f.binds, nil
 }
 
@@ -3529,296 +3505,6 @@ func (f *File) GetExports() ([]trie.TrieExport, error) {
 	return nil, nil
 }
 
-func (f *File) parseBinds(r *bytes.Reader, kind types.BindKind) ([]types.Bind, error) {
-	var binds []types.Bind
-	var ordinalTable []types.Bind
-	var ordinalTableSize uint64
-	var segOffset uint64
-
-	useThreadedRebaseBind := false
-	bind := types.Bind{Kind: kind}
-
-	for {
-		ptr, err := r.ReadByte()
-
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-
-		imm := ptr & types.BIND_IMMEDIATE_MASK
-		opcode := ptr & types.BIND_OPCODE_MASK
-
-		switch opcode {
-		case types.BIND_OPCODE_DONE:
-			if kind != types.LAZY_KIND {
-				return binds, nil
-			}
-			bind = types.Bind{Kind: kind}
-		case types.BIND_OPCODE_SET_DYLIB_ORDINAL_IMM:
-			bind.Dylib = f.LibraryOrdinalName(int(imm))
-		case types.BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB:
-			i, err := trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			bind.Dylib = f.LibraryOrdinalName(int(i))
-		case types.BIND_OPCODE_SET_DYLIB_SPECIAL_IMM:
-			if imm == 0 {
-				bind.Dylib = f.LibraryOrdinalName(int(imm))
-			} else {
-				bind.Dylib = f.LibraryOrdinalName(int(types.BIND_OPCODE_MASK | imm))
-			}
-		case types.BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
-			s, err := readString(r)
-			if err != nil {
-				return nil, err
-			}
-			bind.Name = strings.Trim(s, "\x00")
-			bind.Flags = imm
-		case types.BIND_OPCODE_SET_TYPE_IMM:
-			bind.Type = imm
-		case types.BIND_OPCODE_SET_ADDEND_SLEB:
-			add, err := trie.ReadSleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			bind.Addend = add
-		case types.BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
-			segOffset, err = trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			bind.Start = f.Segments()[imm].Addr
-			bind.Segment = f.Segments()[imm].Name
-			bind.SegStart = f.Segments()[imm].Offset
-		case types.BIND_OPCODE_ADD_ADDR_ULEB:
-			out, err := trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			segOffset += out
-		case types.BIND_OPCODE_DO_BIND:
-			if useThreadedRebaseBind {
-				ordinalTable = append(ordinalTable, bind)
-			} else {
-				if sec := f.FindSectionForVMAddr(f.Segment(bind.Segment).Addr + segOffset); sec != nil {
-					bind.Section = sec.Name
-				}
-				bind.SegOffset = segOffset
-				binds = append(binds, bind)
-				segOffset += f.pointerSize()
-			}
-		case types.BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB:
-			if sec := f.FindSectionForVMAddr(f.Segment(bind.Segment).Addr + segOffset); sec != nil {
-				bind.Section = sec.Name
-			}
-			bind.SegOffset = segOffset
-			binds = append(binds, bind)
-			off, err := trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			segOffset += off + f.pointerSize()
-		case types.BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
-			if sec := f.FindSectionForVMAddr(f.Segment(bind.Segment).Addr + segOffset); sec != nil {
-				bind.Section = sec.Name
-			}
-			bind.SegOffset = segOffset
-			binds = append(binds, bind)
-			segOffset += uint64(imm)*f.pointerSize() + f.pointerSize()
-		case types.BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB:
-			count, err := trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			skip, err := trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			for i := uint64(0); i < count; i++ {
-				if sec := f.FindSectionForVMAddr(f.Segment(bind.Segment).Addr + segOffset); sec != nil {
-					bind.Section = sec.Name
-				}
-				bind.SegOffset = segOffset
-				binds = append(binds, bind)
-				segOffset += skip + f.pointerSize()
-			}
-		case types.BIND_OPCODE_THREADED:
-			switch imm {
-			case types.BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB:
-				ordinalTableSize, err = trie.ReadUleb128(r)
-				if err != nil {
-					return nil, err
-				}
-				useThreadedRebaseBind = true
-			case types.BIND_SUBOPCODE_THREADED_APPLY: // parse chain
-				delta := uint64(0)
-				for {
-					var ptr uint64
-					f.cr.Seek(int64(f.Segment(bind.Segment).Offset+segOffset), io.SeekStart)
-					if err := binary.Read(f.cr, f.ByteOrder, &ptr); err != nil {
-						return nil, fmt.Errorf("failed to read pointer: %v", err)
-					}
-					if (ptr & (1 << 62)) == 0 { // isRebase TODO: handle rebases
-						if (ptr & (1 << 63)) != 0 { // isAuthenticated
-							// uint16_t diversity = (uint16_t)(value >> 32);
-							// bool hasAddressDiversity = (value & (1ULL << 48)) != 0;
-							// uint8_t key = (uint8_t)((value >> 49) & 0x3);
-							// static const char* keyNames[] = {
-							// 	"IA", "IB", "DA", "DB"
-							// };
-							// printf("%-7s %-16s 0x%08llX %10s  %5lld %-16s %s%s with value 0x%016llX (JOP: diversity %d, address %s, %s)\n", segName, sectionName(segIndex, segStartAddr+segOffset), segStartAddr+segOffset, typeName, addend, fromDylib, symbolName, weak_import, value, diversity, hasAddressDiversity ? "true" : "false", keyNames[key]);
-						} else {
-							// // Regular pointer which needs to fit in 51-bits of value.
-							// // C++ RTTI uses the top bit, so we'll allow the whole top-byte
-							// // and the signed-extended bottom 43-bits to be fit in to 51-bits.
-							// uint64_t top8Bits = value & 0x0007F80000000000ULL;
-							// uint64_t bottom43Bits = value & 0x000007FFFFFFFFFFULL;
-							// uint64_t targetValue = ( top8Bits << 13 ) | (((intptr_t)(bottom43Bits << 21) >> 21) & 0x00FFFFFFFFFFFFFF);
-							// targetValue = targetValue + slide;
-							// *(uint64_t*)address = targetValue;
-						}
-					} else {
-						// the ordinal is bits [0..15]
-						ord := ptr & 0xFFFF
-						// XXX: there is a note in LIEF source about adding +1 to ordinalTableSize
-						// when parsing it because of ld64 - I haven't investigated yet - fG!
-						if ord > ordinalTableSize { // TODO: make sure this is right
-							return nil, fmt.Errorf("bind ordinal is out of range")
-						}
-						ordinalTable[ord].Value = ptr
-						ordinalTable[ord].SegOffset = segOffset
-						binds = append(binds, ordinalTable[ord])
-					}
-					// The delta is bits [51..61]
-					// And bit 62 is to tell us if we are a rebase (0) or bind (1)
-					ptr &= ^uint64(1 << 62)
-					delta = (ptr & 0x3FF8000000000000) >> 51
-					segOffset += delta * f.pointerSize()
-					if delta == 0 {
-						break
-					}
-				}
-			default:
-				return nil, fmt.Errorf("bad threaded bind subopcode %#02x", imm)
-			}
-		default:
-			return nil, fmt.Errorf("bad bind opcode %#02x", opcode)
-		}
-	}
-
-	return binds, nil
-}
-
-func (f *File) parseRebase(r *bytes.Reader) ([]types.Rebase, error) {
-	var rebase types.Rebase
-	var rebases []types.Rebase
-
-	for {
-		ptr, err := r.ReadByte()
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return nil, err
-		}
-
-		imm := ptr & types.REBASE_IMMEDIATE_MASK
-		opcode := ptr & types.REBASE_OPCODE_MASK
-
-		switch opcode {
-		case types.REBASE_OPCODE_DONE:
-			return rebases, nil
-		case types.REBASE_OPCODE_SET_TYPE_IMM:
-			rebase.Type = imm
-		case types.REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
-			rebase.Start = f.Segments()[imm].Addr
-			rebase.Segment = f.Segments()[imm].Name
-			rebase.Offset, err = trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-		case types.REBASE_OPCODE_ADD_ADDR_ULEB:
-			off, err := trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			rebase.Offset += off
-		case types.REBASE_OPCODE_ADD_ADDR_IMM_SCALED:
-			rebase.Offset += uint64(imm) * f.pointerSize()
-		case types.REBASE_OPCODE_DO_REBASE_IMM_TIMES:
-			for i := byte(0); i < imm; i++ {
-				f.cr.Seek(int64(f.Segment(rebase.Segment).Offset+rebase.Offset), io.SeekStart)
-				if err := binary.Read(f.cr, f.ByteOrder, &rebase.Value); err != nil {
-					return nil, fmt.Errorf("failed to read pointer: %v", err)
-				}
-				if sec := f.FindSectionForVMAddr(f.Segment(rebase.Segment).Addr + rebase.Offset); sec != nil {
-					rebase.Section = sec.Name
-				}
-				rebases = append(rebases, rebase)
-				rebase.Offset += f.pointerSize()
-			}
-		case types.REBASE_OPCODE_DO_REBASE_ULEB_TIMES:
-			count, err := trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			for i := uint64(0); i < count; i++ {
-				f.cr.Seek(int64(f.Segment(rebase.Segment).Offset+rebase.Offset), io.SeekStart)
-				if err := binary.Read(f.cr, f.ByteOrder, &rebase.Value); err != nil {
-					return nil, fmt.Errorf("failed to read pointer: %v", err)
-				}
-				if sec := f.FindSectionForVMAddr(f.Segment(rebase.Segment).Addr + rebase.Offset); sec != nil {
-					rebase.Section = sec.Name
-				}
-				rebases = append(rebases, rebase)
-				rebase.Offset += f.pointerSize()
-			}
-		case types.REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB:
-			f.cr.Seek(int64(f.Segment(rebase.Segment).Offset+rebase.Offset), io.SeekStart)
-			if err := binary.Read(f.cr, f.ByteOrder, &rebase.Value); err != nil {
-				return nil, fmt.Errorf("failed to read pointer: %v", err)
-			}
-			if sec := f.FindSectionForVMAddr(f.Segment(rebase.Segment).Addr + rebase.Offset); sec != nil {
-				rebase.Section = sec.Name
-			}
-			rebases = append(rebases, rebase)
-			off, err := trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			rebase.Offset += off + f.pointerSize()
-		case types.REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB:
-			count, err := trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			skip, err := trie.ReadUleb128(r)
-			if err != nil {
-				return nil, err
-			}
-			for i := uint64(0); i < count; i++ {
-				f.cr.Seek(int64(f.Segment(rebase.Segment).Offset+rebase.Offset), io.SeekStart)
-				if err := binary.Read(f.cr, f.ByteOrder, &rebase.Value); err != nil {
-					return nil, fmt.Errorf("failed to read pointer: %v", err)
-				}
-				if sec := f.FindSectionForVMAddr(f.Segment(rebase.Segment).Addr + rebase.Offset); sec != nil {
-					rebase.Section = sec.Name
-				}
-				rebases = append(rebases, rebase)
-				rebase.Offset += skip + f.pointerSize()
-			}
-		default:
-			return nil, fmt.Errorf("bad rebase opcode %#02x", opcode)
-		}
-	}
-
-	return rebases, nil
-}
-
 // ImportedSymbols returns the names of all symbols
 // referred to by the binary f that are expected to be
 // satisfied by other libraries at dynamic load time.
@@ -3829,9 +3515,28 @@ func (f *File) ImportedSymbols() ([]Symbol, error) {
 
 	st := f.Symtab
 	dt := f.Dysymtab
+	undefined, err := undefinedSymbols(st.Syms, &dt.DysymtabCmd)
+	if err != nil {
+		return nil, &FormatError{0, err.Error(), nil}
+	}
 	var all []Symbol
-	all = append(all, st.Syms[dt.Iundefsym:dt.Iundefsym+dt.Nundefsym]...)
+	all = append(all, undefined...)
 	return all, nil
+}
+
+// undefinedSymbols returns the part of syms that the dynamic symbol table
+// command declares undefined.
+func undefinedSymbols(syms []Symbol, hdr *types.DysymtabCmd) ([]Symbol, error) {
+	start, count := uint64(hdr.Iundefsym), uint64(hdr.Nundefsym)
+	if start > uint64(len(syms)) {
+		return nil, fmt.Errorf("undefined symbols index in dynamic symbol table command "+
+			"is greater than symbol table length (%d > %d)", start, len(syms))
+	}
+	if start+count > uint64(len(syms)) {
+		return nil, fmt.Errorf("number of undefined symbols after index in dynamic symbol table "+
+			"command is greater than symbol table length (%d > %d)", start+count, len(syms))
+	}
+	return syms[start : start+count], nil
 }
 
 // ImportedSymbolNames returns the names of all symbols

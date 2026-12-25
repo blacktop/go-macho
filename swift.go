@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/bits"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -540,15 +541,21 @@ func (f *File) GetSwiftDynamicReplacementInfoForOpaqueTypes() (*swift.AutomaticD
 			return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
 		}
 
+		r := bytes.NewReader(dat)
 		var rep2 swift.AutomaticDynamicReplacementsSome
-		if err := binary.Read(bytes.NewReader(dat), f.ByteOrder, &rep2.Flags); err != nil {
+		if err := binary.Read(r, f.ByteOrder, &rep2.Flags); err != nil {
 			return nil, fmt.Errorf("failed to read %T: %v", rep2.Flags, err)
 		}
-		if err := binary.Read(bytes.NewReader(dat), f.ByteOrder, &rep2.NumReplacements); err != nil {
+		if err := binary.Read(r, f.ByteOrder, &rep2.NumReplacements); err != nil {
 			return nil, fmt.Errorf("failed to read %T: %v", rep2.NumReplacements, err)
 		}
+		size := uint64(binary.Size(swift.DynamicReplacementSomeDescriptor{}))
+		if uint64(rep2.NumReplacements)*size > uint64(r.Len()) {
+			return nil, fmt.Errorf("%s.%s declares %d replacements but has only %d bytes for them",
+				sec.Seg, sec.Name, rep2.NumReplacements, r.Len())
+		}
 		rep2.Replacements = make([]swift.DynamicReplacementSomeDescriptor, rep2.NumReplacements)
-		if err := binary.Read(bytes.NewReader(dat), f.ByteOrder, &rep2.Replacements); err != nil {
+		if err := binary.Read(r, f.ByteOrder, &rep2.Replacements); err != nil {
 			return nil, fmt.Errorf("failed to read %T: %v", rep2.Replacements, err)
 		}
 
@@ -841,12 +848,9 @@ func (f *File) GetSwiftColocateTypeDescriptors() ([]swift.Type, error) {
 // GetSwiftColocateMetadata parses all the colocated metadata in the __TEXT.__textg_swiftm section
 func (f *File) GetSwiftColocateMetadata() ([]swift.ConformanceDescriptor, error) {
 	if sec := f.Section("__TEXT", "__textg_swiftm"); sec != nil {
-		off, err := f.vma.GetOffset(sec.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert vmaddr: %v", err)
-		}
-		f.cr.Seek(int64(off), io.SeekStart)
-		panic("not implimented") // FIXME: finish me (I can't find any examples of this section in the wild)
+		// No example of this section has been found in the wild.
+		return nil, fmt.Errorf("parsing %s.%s at %#x is not implemented: %w",
+			sec.Seg, sec.Name, sec.Addr, errors.ErrUnsupported)
 	}
 	return nil, fmt.Errorf("MachO has no '__textg_swiftm' section: %w", ErrSwiftSectionError)
 }
@@ -2660,18 +2664,26 @@ func (f *File) symbolLookup(addr uint64) (string, error) {
 		ptr = addr
 	}
 
-	if bind, err := f.GetBindName(ptr); err == nil {
-		return bind, nil
-	} else if syms, err := f.FindAddressSymbols(ptr); err == nil {
-		if len(syms) > 0 {
-			for _, s := range syms {
-				if !s.Type.IsDebugSym() {
-					return s.Name, nil
-				}
+	if name, ok := f.bindOrSymbolName(ptr); ok {
+		return name, nil
+	}
+	return "", fmt.Errorf("failed to find symbol for address %#x", addr)
+}
+
+// bindOrSymbolName returns the name of the bind at addr or, without one, of the
+// first symbol there that is not a debug symbol.
+func (f *File) bindOrSymbolName(addr uint64) (string, bool) {
+	if bind, err := f.GetBindName(addr); err == nil {
+		return bind, true
+	}
+	if syms, err := f.FindAddressSymbols(addr); err == nil {
+		for _, s := range syms {
+			if !s.Type.IsDebugSym() {
+				return s.Name, true
 			}
 		}
 	}
-	return "", fmt.Errorf("failed to find symbol for address %#x", addr)
+	return "", false
 }
 
 func normalizeObjCProtocolSymbol(name string) string {
@@ -2758,89 +2770,109 @@ func (f *File) objcProtocolNameAtAddress(addr uint64) (string, error) {
 	return name, nil
 }
 
-func (f *File) getContextDesc(addr uint64) (ctx *swift.TargetModuleContext, err error) {
-	var ptr uint64
-
-	if (addr & 1) == 1 {
-		// Indirect pointer: the relative-offset points at a GOT slot whose
-		// content is the real descriptor address.  On-disk binaries often
-		// have chained-fixup encodings in those slots, so the slot's raw
-		// value is not a valid VM address.  Fall back to a bind-name lookup
-		// rather than returning a hard error.
-		addr = addr &^ 1
-		if err = f.checkFileData(addr, sizeOfInt64); err == nil {
-			ptr, err = f.GetPointerAtAddress(addr)
-		}
-		if err != nil {
-			if bind, err := f.GetBindName(addr); err == nil {
-				return &swift.TargetModuleContext{Name: bind}, nil
-			}
-			return &swift.TargetModuleContext{}, nil
-		}
-	} else {
-		ptr = addr
+// getContextDesc reads the context descriptor at addr and the names of its
+// ancestors. A set low bit in an address marks an indirect pointer.
+func (f *File) getContextDesc(addr uint64) (*swift.TargetModuleContext, error) {
+	ctx, ptr, err := f.readContextDesc(addr)
+	if err != nil {
+		return nil, err
 	}
 
+	visited := map[uint64]struct{}{ptr: {}}
+	var ancestors []string // innermost first
+	for child := ctx; child.ParentOffset.IsSet(); {
+		parent, ptr, err := f.readContextDesc(child.ParentOffset.GetAddress())
+		if err != nil {
+			return nil, fmt.Errorf(
+				"failed to read swift context descriptor parent context: %w", err)
+		}
+		if _, ok := visited[ptr]; ok {
+			return nil, fmt.Errorf("swift context descriptor at %#x is its own ancestor", ptr)
+		}
+		visited[ptr] = struct{}{}
+		if parent.Name != "" {
+			ancestors = append(ancestors, parent.Name)
+		}
+		child = parent
+	}
+	slices.Reverse(ancestors)
+	ctx.Parent = strings.Join(ancestors, ".")
+
+	return ctx, nil
+}
+
+// readContextDesc reads one context descriptor, without its ancestors, and
+// returns it with its resolved address. A descriptor that is unavailable in
+// this binary yields a context without a parent, named by its bind or symbol
+// when there is one, so that callers can continue without the qualification.
+func (f *File) readContextDesc(addr uint64) (*swift.TargetModuleContext, uint64, error) {
+	ptr, err := f.contextDescAddress(addr)
+	if err != nil {
+		return f.boundContext(addr &^ 1), addr &^ 1, nil
+	}
 	if ptr == 0 {
-		return &swift.TargetModuleContext{}, nil
+		return &swift.TargetModuleContext{}, 0, nil
 	}
 
 	descSize := uint64((swift.TargetModuleContextDescriptor{}).Size())
 	if err := f.checkFileData(ptr, descSize); err != nil || f.cr.SeekToAddr(ptr) != nil {
-		if bind, err := f.GetBindName(ptr); err == nil {
-			return &swift.TargetModuleContext{Name: bind}, nil
-		} else if syms, err := f.FindAddressSymbols(ptr); err == nil {
-			if len(syms) > 0 {
-				for _, s := range syms {
-					if !s.Type.IsDebugSym() {
-						return &swift.TargetModuleContext{Name: s.Name}, nil
-					}
-				}
-			}
-		}
-		// The descriptor is unavailable in this binary; return an empty context
-		// so callers can continue without the parent qualification.
-		return &swift.TargetModuleContext{}, nil
+		return f.externalContext(ptr), ptr, nil
 	}
 
-	ctx = &swift.TargetModuleContext{}
+	ctx := &swift.TargetModuleContext{}
 	if err := ctx.TargetModuleContextDescriptor.Read(f.cr, ptr); err != nil {
 		// The address is in-range but doesn't contain a valid descriptor
 		// (e.g., indirect pointer resolved to a non-descriptor location).
-		// Try symbol resolution before giving up.
-		if bind, err := f.GetBindName(ptr); err == nil {
-			return &swift.TargetModuleContext{Name: bind}, nil
-		}
-		return &swift.TargetModuleContext{}, nil
+		return f.boundContext(ptr), ptr, nil
 	}
 
-	if ctx.ParentOffset.IsSet() {
-		parent, err := f.getContextDesc(ctx.ParentOffset.GetAddress())
-		if err != nil {
-			return nil, fmt.Errorf("failed to read swift context descriptor parent context: %w", err)
-		}
-		if parent.Parent != "" {
-			if parent.Name != "" {
-				ctx.Parent = parent.Parent + "." + parent.Name
-			} else {
-				ctx.Parent = parent.Parent
-			}
-		} else {
-			ctx.Parent = parent.Name
+	ctx.Name, err = f.contextName(&ctx.TargetModuleContextDescriptor)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to read swift module context name: %w", err)
+	}
+	return ctx, ptr, nil
+}
+
+// contextName returns the descriptor's name, or "" if its kind has none.
+func (f *File) contextName(desc *swift.TargetModuleContextDescriptor) (string, error) {
+	switch desc.Flags.Kind() {
+	case swift.CDKindModule, swift.CDKindProtocol, swift.CDKindClass, swift.CDKindStruct,
+		swift.CDKindEnum:
+		if desc.NameOffset.IsSet() {
+			return f.GetCString(desc.NameOffset.GetAddress())
 		}
 	}
+	return "", nil
+}
 
-	switch ctx.Flags.Kind() {
-	case swift.CDKindModule, swift.CDKindProtocol, swift.CDKindClass, swift.CDKindStruct, swift.CDKindEnum:
-		if ctx.NameOffset.IsSet() {
-			ctx.Name, err = f.GetCString(ctx.NameOffset.GetAddress())
-			if err != nil {
-				return nil, fmt.Errorf("failed to read swift module context name: %w", err)
-			}
-		}
+// contextDescAddress resolves an indirect context descriptor pointer: the
+// relative offset points at a GOT slot whose content is the real descriptor
+// address.
+func (f *File) contextDescAddress(addr uint64) (uint64, error) {
+	if addr&1 == 0 {
+		return addr, nil
 	}
+	addr &^= 1
+	if err := f.checkFileData(addr, sizeOfInt64); err != nil {
+		return 0, err
+	}
+	return f.GetPointerAtAddress(addr)
+}
 
-	return ctx, nil
+// boundContext returns a context named by the bind at addr, if there is one.
+func (f *File) boundContext(addr uint64) *swift.TargetModuleContext {
+	bind, err := f.GetBindName(addr)
+	if err != nil {
+		return &swift.TargetModuleContext{}
+	}
+	return &swift.TargetModuleContext{Name: bind}
+}
+
+// externalContext returns a context named by the bind or symbol at addr, if
+// there is one.
+func (f *File) externalContext(addr uint64) *swift.TargetModuleContext {
+	name, _ := f.bindOrSymbolName(addr)
+	return &swift.TargetModuleContext{Name: name}
 }
 
 func (f *File) swiftSymbolicName(addr uint64) (string, error) {

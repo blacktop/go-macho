@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -601,61 +602,81 @@ func (s *Section) PutRelocs(b []byte, o binary.ByteOrder) int {
 	return a
 }
 
+// zlibHeaderSize is the size of a compressed section's header: "ZLIB" and the
+// big-endian size of the uncompressed data.
+const zlibHeaderSize = 12
+
+// UncompressedSize returns the size of the section's data once uncompressed.
+// A section without a readable compression header counts as uncompressed.
 func (s *Section) UncompressedSize() uint64 {
 	if !strings.HasPrefix(s.Name, "__z") {
 		return s.Size
 	}
-	b := make([]byte, 12)
-	n, err := s.sr.ReadAt(b, 0)
-	if err != nil {
-		panic("Malformed object file")
-	}
-	if n != len(b) {
+	b := make([]byte, zlibHeaderSize)
+	if _, err := s.sr.ReadAt(b, 0); err != nil || string(b[:4]) != "ZLIB" {
 		return s.Size
 	}
-	if string(b[:4]) == "ZLIB" {
-		return binary.BigEndian.Uint64(b[4:12])
-	}
-	return s.Size
+	return binary.BigEndian.Uint64(b[4:])
 }
 
+// UncompressedData reads and returns the contents of the section, uncompressed
+// if the section is compressed.
+func (s *Section) UncompressedData() ([]byte, error) {
+	data, err := s.Data()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read section %s.%s: %w", s.Seg, s.Name, err)
+	}
+	if !strings.HasPrefix(s.Name, "__z") || !bytes.HasPrefix(data, []byte("ZLIB")) ||
+		len(data) < zlibHeaderSize {
+		return data, nil
+	}
+	size := binary.BigEndian.Uint64(data[4:zlibHeaderSize])
+	out, err := uncompress(data[zlibHeaderSize:], size)
+	if err != nil {
+		return nil, fmt.Errorf("failed to uncompress section %s.%s to its declared %d bytes: %w",
+			s.Seg, s.Name, size, err)
+	}
+	return out, nil
+}
+
+// uncompress returns the contents of a zlib stream that holds exactly size bytes.
+func uncompress(stream []byte, size uint64) ([]byte, error) {
+	r, err := zlib.NewReader(bytes.NewReader(stream))
+	if err != nil {
+		return nil, err
+	}
+	out, err := saferio.ReadData(r, size)
+	if err != nil {
+		return nil, err
+	}
+	// The reader verifies the checksum only when it reaches the end of the stream.
+	var extra [1]byte
+	if _, err := io.ReadFull(r, extra[:]); err == nil {
+		return nil, errors.New("stream holds more data")
+	} else if err != io.EOF {
+		return nil, err
+	}
+	if err := r.Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// PutData copies the section's s.Size bytes of data to b. It leaves b unchanged
+// if the data cannot be read; use Data to get the error.
 func (s *Section) PutData(b []byte) {
-	bb := b[0:s.Size]
-	n, err := s.sr.ReadAt(bb, 0)
-	if err != nil || uint64(n) != s.Size {
-		panic("Malformed object file (ReadAt error)")
+	if data, err := s.Data(); err == nil {
+		copy(b[:len(data)], data)
 	}
 }
 
+// PutUncompressedData copies the section's s.UncompressedSize() bytes of
+// uncompressed data to b. It leaves b unchanged if the section is malformed;
+// use UncompressedData to get the error.
 func (s *Section) PutUncompressedData(b []byte) {
-	if strings.HasPrefix(s.Name, "__z") {
-		bb := make([]byte, 12)
-		n, err := s.sr.ReadAt(bb, 0)
-		if err != nil {
-			panic("Malformed object file")
-		}
-		if n == len(bb) && string(bb[:4]) == "ZLIB" {
-			size := binary.BigEndian.Uint64(bb[4:12])
-			// Decompress starting at b[12:]
-			r, err := zlib.NewReader(io.NewSectionReader(s, 12, int64(size)-12))
-			if err != nil {
-				panic("Malformed object file (zlib.NewReader error)")
-			}
-			n, err := io.ReadFull(r, b[0:size])
-			if err != nil {
-				panic("Malformed object file (ReadFull error)")
-			}
-			if uint64(n) != size {
-				panic(fmt.Sprintf("PutUncompressedData, expected to read %d bytes, instead read %d", size, n))
-			}
-			if err := r.Close(); err != nil {
-				panic("Malformed object file (Close error)")
-			}
-			return
-		}
+	if data, err := s.UncompressedData(); err == nil {
+		copy(b[:len(data)], data)
 	}
-	// Not compressed
-	s.PutData(b)
 }
 
 func (s *Section) Copy() *Section {

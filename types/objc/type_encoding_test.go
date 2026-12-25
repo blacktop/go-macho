@@ -270,3 +270,61 @@ func TestArgumentTypeMalformedNoPanic(t *testing.T) {
 		t.Errorf("ArgumentType(%d) = %q, want %q", n, got, "<error>")
 	}
 }
+
+func TestPropertyAttributes(t *testing.T) {
+	for _, tc := range []struct {
+		encoded, typ, attrs string
+		optional            bool
+	}{
+		{encoded: "Tc,R,N,GisEnabled,V_enabled", typ: "signed char ",
+			attrs: "(readonly, nonatomic, getter=isEnabled) "},
+		{encoded: "Tc,GisOn,SsetPowerOn:,?", typ: "signed char ",
+			attrs: "(getter=isOn, setter=setPowerOn:) ", optional: true},
+		{encoded: `T@"NSString",C,D,N,V_name`, typ: "NSString *", attrs: "(copy, nonatomic) "},
+		{encoded: "T@?,&,W,P,A", typ: "id /* block */ ",
+			attrs: "(retain, weak, collectable, atomic) "},
+		{encoded: "T,N,C", typ: " ", attrs: "(nonatomic, copy) "}, // Swift property without a type
+		{encoded: "T@,", typ: "id "},
+		{encoded: "T@,,N", typ: "id ", attrs: "(nonatomic) "},
+		{encoded: "T@", typ: "id "},
+		{encoded: "", typ: "?"},
+	} {
+		p := Property{EncodedAttributes: tc.encoded}
+		if got := p.Type(); got != tc.typ {
+			t.Errorf("%q: type = %q, want %q", tc.encoded, got, tc.typ)
+		}
+		attrs, optional := p.Attributes()
+		if attrs != tc.attrs || optional != tc.optional {
+			t.Errorf("%q: attributes = %q, %t, want %q, %t",
+				tc.encoded, attrs, optional, tc.attrs, tc.optional)
+		}
+	}
+}
+
+// The commas inside a type do not separate attributes.
+func TestPropertyAttributesAfterTypeWithCommas(t *testing.T) {
+	p := Property{EncodedAttributes: `T{tuple<A,Gadget,Set,R>="a"i},N,Gtuple`}
+	if attrs, _ := p.Attributes(); attrs != "(nonatomic, getter=tuple) " {
+		t.Errorf("attributes = %q", attrs)
+	}
+	if typ := p.Type(); typ != "struct tuple<A,Gadget,Set,R> { int a; } " {
+		t.Errorf("type = %q", typ)
+	}
+}
+
+// Clang emits these C++ names, whose brackets do not match.
+func TestPropertyTypeWithUnbalancedBrackets(t *testing.T) {
+	for encoded, want := range map[string]string{
+		`T{Foo<'<', 'b'>="i"i},N,Vfoo`:       "struct Foo<'<', 'b'> { int i; } ",
+		`T{Foo<'a', '}'>="i"i},N,Vfoo`:       "struct Foo<'a', '}'> { int i; } ",
+		`T{Less<int, &operator<>="i"i},N,Vf`: "struct Less<int, &operator<> { int i; } ",
+	} {
+		p := Property{EncodedAttributes: encoded}
+		if typ := p.Type(); typ != want {
+			t.Errorf("%q: type = %q, want %q", encoded, typ, want)
+		}
+		if attrs, _ := p.Attributes(); attrs != "(nonatomic) " {
+			t.Errorf("%q: attributes = %q", encoded, attrs)
+		}
+	}
+}

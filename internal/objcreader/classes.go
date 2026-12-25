@@ -145,6 +145,9 @@ func (f *Reader) disablePreattachedCategories(vmaddr uint64) (uint64, error) {
 				uint64(int64(curr)+int64(idx*binary.Size(entry))+entry.MethodListOffset()))
 		}
 
+		if len(mladdrs) == 0 {
+			return 0, fmt.Errorf("entry_list_t at %#x has no entries", vmaddr&^1)
+		}
 		return mladdrs[len(mladdrs)-1], nil
 	}
 	return vmaddr, nil
@@ -155,7 +158,7 @@ func (f *Reader) GetObjCClass(vmaddr uint64) (*objc.Class, error) {
 	if err := f.ensureObjCNonFragileRuntime("GetObjCClass"); err != nil {
 		return nil, err
 	}
-	return f.readObjCClass(vmaddr, true)
+	return f.readObjCClass(vmaddr, true, make(activeAddrs))
 }
 
 // GetObjCClass2 preserves the raw method-cache bucket field.
@@ -163,13 +166,19 @@ func (f *Reader) GetObjCClass2(vmaddr uint64) (*objc.Class, error) {
 	if err := f.ensureObjCNonFragileRuntime("GetObjCClass2"); err != nil {
 		return nil, err
 	}
-	return f.readObjCClass(vmaddr, false)
+	return f.readObjCClass(vmaddr, false, make(activeAddrs))
 }
 
-func (f *Reader) readObjCClass(vmaddr uint64, decodeBuckets bool) (*objc.Class, error) {
+func (f *Reader) readObjCClass(
+	vmaddr uint64, decodeBuckets bool, active activeAddrs,
+) (*objc.Class, error) {
 	if c, ok := f.GetObjC(vmaddr); ok {
 		return c.(*objc.Class), nil
 	}
+	if err := active.enter(vmaddr); err != nil {
+		return nil, fmt.Errorf("failed to read objc_class_t: %w", err)
+	}
+	defer active.leave(vmaddr)
 	classPtr, err := f.readObjCClassRecord(vmaddr, decodeBuckets)
 	if err != nil {
 		return nil, err
@@ -185,11 +194,11 @@ func (f *Reader) readObjCClass(vmaddr uint64, decodeBuckets bool) (*objc.Class, 
 	if err != nil {
 		return nil, err
 	}
-	superClass, err := f.objcSuperclass(vmaddr, classPtr, info.Flags, decodeBuckets)
+	superClass, err := f.objcSuperclass(vmaddr, classPtr, info.Flags, decodeBuckets, active)
 	if err != nil {
 		return nil, err
 	}
-	isaClass, methods, err := f.objcIsa(vmaddr, classPtr, info.Flags)
+	isaClass, methods, err := f.objcIsa(vmaddr, classPtr, info.Flags, active)
 	if err != nil {
 		return nil, err
 	}
@@ -230,6 +239,7 @@ func (f *Reader) readObjCClassRecord(
 
 func (f *Reader) objcSuperclass(
 	vmaddr uint64, ptr objc.ObjcClass64, flags objc.ClassRoFlags, decodeBuckets bool,
+	active activeAddrs,
 ) (*objc.Class, error) {
 	if ptr.SuperclassVMAddr == 0 {
 		return f.boundObjCClass(vmaddr+uint64(unsafe.Offsetof(ptr.SuperclassVMAddr)), flags), nil
@@ -240,12 +250,12 @@ func (f *Reader) objcSuperclass(
 	if flags.IsMeta() {
 		return &objc.Class{Name: "<META>"}, nil
 	}
-	class, _, err := f.resolveObjCClass(ptr.SuperclassVMAddr, vmaddr, decodeBuckets)
+	class, _, err := f.resolveObjCClass(ptr.SuperclassVMAddr, vmaddr, decodeBuckets, active)
 	return class, err
 }
 
 func (f *Reader) objcIsa(
-	vmaddr uint64, ptr objc.ObjcClass64, flags objc.ClassRoFlags,
+	vmaddr uint64, ptr objc.ObjcClass64, flags objc.ClassRoFlags, active activeAddrs,
 ) (*objc.Class, []objc.Method, error) {
 	if ptr.IsaVMAddr == 0 {
 		return f.boundObjCClass(vmaddr+uint64(unsafe.Offsetof(ptr.IsaVMAddr)), flags), nil, nil
@@ -253,7 +263,7 @@ func (f *Reader) objcIsa(
 	if flags.IsMeta() {
 		return &objc.Class{}, nil, nil
 	}
-	class, cached, err := f.resolveObjCClass(ptr.IsaVMAddr, vmaddr, true)
+	class, cached, err := f.resolveObjCClass(ptr.IsaVMAddr, vmaddr, true, active)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -265,15 +275,18 @@ func (f *Reader) objcIsa(
 
 // resolveObjCClass caches only successfully parsed class records.
 func (f *Reader) resolveObjCClass(
-	addr, owner uint64, decodeBuckets bool,
+	addr, owner uint64, decodeBuckets bool, active activeAddrs,
 ) (*objc.Class, bool, error) {
 	if value, ok := f.GetObjC(addr); ok {
 		return value.(*objc.Class), true, nil
 	}
-	class, err := f.readObjCClass(addr, decodeBuckets)
+	class, err := f.readObjCClass(addr, decodeBuckets, active)
 	if err == nil {
 		f.PutObjC(addr, class)
 		return class, false, nil
+	}
+	if errors.Is(err, errObjCCycle) || errors.Is(err, errObjCDepth) {
+		return nil, false, fmt.Errorf("class %#x: %w", owner, err)
 	}
 	if !f.HasFixups() {
 		return &objc.Class{}, false, nil

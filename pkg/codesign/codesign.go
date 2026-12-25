@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
@@ -95,15 +96,6 @@ func (cs *CodeSignature) MarshalJSON() ([]byte, error) {
 func ParseCodeSignature(cmddat []byte) (*CodeSignature, error) {
 	r := bytes.NewReader(cmddat)
 	cs := &CodeSignature{}
-	payloadLen := func(total uint32, headerSize int, baseOffset uint32) (int, error) {
-		if total < uint32(headerSize) {
-			return 0, fmt.Errorf("invalid blob length %d (header %d)", total, headerSize)
-		}
-		if uint64(baseOffset)+uint64(total) > uint64(len(cmddat)) {
-			return 0, fmt.Errorf("blob length %d exceeds code signature data", total)
-		}
-		return int(total) - headerSize, nil
-	}
 
 	csBlob := types.SuperBlob{}
 	if err := binary.Read(r, binary.BigEndian, &csBlob.SbHeader); err != nil {
@@ -116,320 +108,366 @@ func ParseCodeSignature(cmddat []byte) (*CodeSignature, error) {
 	}
 
 	for _, index := range csIndex {
-
-		r.Seek(int64(index.Offset), io.SeekStart)
-
-		switch index.Type {
-		case types.CSSLOT_CODEDIRECTORY:
-			fallthrough
-		case types.CSSLOT_ALTERNATE_CODEDIRECTORIES:
-			cd, err := parseCodeDirectory(r, index.Offset, uint32(len(cmddat)))
-			if err != nil {
-				return nil, err
-			}
-			cs.CodeDirectories = append(cs.CodeDirectories, *cd)
-		case types.CSSLOT_REQUIREMENTS:
-			var hdr types.RequirementsBlob
-			if err := binary.Read(r, binary.BigEndian, &hdr); err != nil {
-				return nil, err
-			}
-			datLen, err := payloadLen(hdr.Length, binary.Size(types.RequirementsBlob{}), index.Offset)
-			if err != nil {
-				return nil, err
-			}
-			reqData := make([]byte, datLen)
-			if err := binary.Read(r, binary.BigEndian, &reqData); err != nil {
-				return nil, err
-			}
-			reqs, err := types.ParseRequirementSet(hdr, reqData)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse CSSLOT_REQUIREMENTS: %w", err)
-			}
-			cs.Requirements = append(cs.Requirements, reqs...)
-		case types.CSSLOT_ENTITLEMENTS:
-			entBlob := types.BlobHeader{}
-			if err := binary.Read(r, binary.BigEndian, &entBlob); err != nil {
-				return nil, err
-			}
-			if entBlob.Magic != types.MAGIC_EMBEDDED_ENTITLEMENTS {
-				return nil, fmt.Errorf("invalid CSSLOT_ENTITLEMENTS blob magic: %s", entBlob.Magic)
-			}
-			plistLen, err := payloadLen(entBlob.Length, binary.Size(entBlob), index.Offset)
-			if err != nil {
-				return nil, err
-			}
-			plistData := make([]byte, plistLen)
-			if err := binary.Read(r, binary.BigEndian, &plistData); err != nil {
-				return nil, err
-			}
-			cs.Entitlements = string(plistData)
-		case types.CSSLOT_CMS_SIGNATURE:
-			cmsBlob := types.BlobHeader{}
-			if err := binary.Read(r, binary.BigEndian, &cmsBlob); err != nil {
-				return nil, err
-			}
-			if cmsBlob.Magic != types.MAGIC_BLOBWRAPPER {
-				return nil, fmt.Errorf("invalid CSSLOT_CMS_SIGNATURE blob magic: %s", cmsBlob.Magic)
-			}
-			cmsLen, err := payloadLen(cmsBlob.Length, binary.Size(cmsBlob), index.Offset)
-			if err != nil {
-				return nil, err
-			}
-			cmsData := make([]byte, cmsLen)
-			if err := binary.Read(r, binary.BigEndian, &cmsData); err != nil {
-				return nil, err
-			}
-			// NOTE: openssl pkcs7 -inform DER -in <cmsData> -print_certs -text -noout
-			cs.CMSSignature = cmsData
-		case types.CSSLOT_ENTITLEMENTS_DER:
-			entDerBlob := types.BlobHeader{}
-			if err := binary.Read(r, binary.BigEndian, &entDerBlob); err != nil {
-				return nil, err
-			}
-			if entDerBlob.Magic != types.MAGIC_EMBEDDED_ENTITLEMENTS_DER {
-				return nil, fmt.Errorf("invalid CSSLOT_ENTITLEMENTS_DER blob magic: %s", entDerBlob.Magic)
-			}
-			entDerLen, err := payloadLen(entDerBlob.Length, binary.Size(entDerBlob), index.Offset)
-			if err != nil {
-				return nil, err
-			}
-			entDerData := make([]byte, entDerLen)
-			if err := binary.Read(r, binary.BigEndian, &entDerData); err != nil {
-				return nil, err
-			}
-			cs.EntitlementsDER = entDerData
-		case types.CSSLOT_REP_SPECIFIC:
-			fallthrough // TODO 🤷‍♂️
-		case types.CSSLOT_INFOSLOT:
-			fallthrough // TODO 🤷‍♂️
-		case types.CSSLOT_RESOURCEDIR:
-			fallthrough // TODO 🤷‍♂️
-		case types.CSSLOT_APPLICATION:
-			fallthrough // TODO 🤷‍♂️
-		case types.CSSLOT_IDENTIFICATIONSLOT:
-			fallthrough // TODO 🤷‍♂️
-		case types.CSSLOT_TICKETSLOT:
-			fallthrough // TODO 🤷‍♂️
-		case types.CSSLOT_LAUNCH_CONSTRAINT_SELF, types.CSSLOT_LAUNCH_CONSTRAINT_PARENT, types.CSSLOT_LAUNCH_CONSTRAINT_RESPONSIBLE, types.CSSLOT_LIBRARY_CONSTRAINT:
-			lcBlob := types.BlobHeader{}
-			if err := binary.Read(r, binary.BigEndian, &lcBlob); err != nil {
-				return nil, err
-			}
-			if lcBlob.Magic != types.MAGIC_EMBEDDED_LAUNCH_CONSTRAINT {
-				return nil, fmt.Errorf("invalid CSSLOT_LAUNCH_CONSTRAINT_SELF blob magic: %s", lcBlob.Magic)
-			}
-			lcLen, err := payloadLen(lcBlob.Length, binary.Size(lcBlob), index.Offset)
-			if err != nil {
-				return nil, err
-			}
-			lcData := make([]byte, lcLen)
-			if err := binary.Read(r, binary.BigEndian, &lcData); err != nil {
-				return nil, err
-			}
-			switch index.Type {
-			case types.CSSLOT_LAUNCH_CONSTRAINT_SELF:
-				cs.LaunchConstraintsSelf = lcData
-			case types.CSSLOT_LAUNCH_CONSTRAINT_PARENT:
-				cs.LaunchConstraintsParent = lcData
-			case types.CSSLOT_LAUNCH_CONSTRAINT_RESPONSIBLE:
-				cs.LaunchConstraintsResponsible = lcData
-			case types.CSSLOT_LIBRARY_CONSTRAINT:
-				cs.LibraryConstraints = lcData
-			}
-		default:
-			cs.Errors = append(cs.Errors, fmt.Errorf("unknown slot type: %s, please notify author", index.Type))
+		if err := cs.parseSlot(r, index); err != nil {
+			return nil, err
 		}
 	}
 	return cs, nil
 }
 
-func parseCodeDirectory(r *bytes.Reader, offset uint32, maxSize uint32) (*types.CodeDirectory, error) {
-	var cd types.CodeDirectory
-	if err := binary.Read(r, binary.BigEndian, &cd.BlobHeader); err != nil {
+func (cs *CodeSignature) parseSlot(r *bytes.Reader, index types.BlobIndex) error {
+	r.Seek(int64(index.Offset), io.SeekStart)
+
+	if slot, ok := dataSlots[index.Type]; ok {
+		data, err := readSlotData(r, index, slot.magic)
+		if err != nil {
+			return err
+		}
+		slot.store(cs, data)
+		return nil
+	}
+
+	switch index.Type {
+	case types.CSSLOT_CODEDIRECTORY, types.CSSLOT_ALTERNATE_CODEDIRECTORIES:
+		cd, err := parseCodeDirectory(r, index.Offset)
+		if err != nil {
+			return err
+		}
+		cs.CodeDirectories = append(cs.CodeDirectories, *cd)
+	case types.CSSLOT_REQUIREMENTS:
+		return cs.parseRequirements(r, index.Offset)
+	case types.CSSLOT_INFOSLOT, types.CSSLOT_RESOURCEDIR, types.CSSLOT_APPLICATION,
+		types.CSSLOT_REP_SPECIFIC, types.CSSLOT_IDENTIFICATIONSLOT, types.CSSLOT_TICKETSLOT:
+		// Valid slots whose contents CodeSignature does not represent.
+	default:
+		cs.Errors = append(cs.Errors,
+			fmt.Errorf("unknown slot type: %s, please notify author", index.Type))
+	}
+	return nil
+}
+
+// dataSlots are the slots whose blob payload is stored as is.
+var dataSlots = map[types.SlotType]struct {
+	magic types.Magic
+	store func(cs *CodeSignature, data []byte)
+}{
+	types.CSSLOT_ENTITLEMENTS: {types.MAGIC_EMBEDDED_ENTITLEMENTS,
+		func(cs *CodeSignature, data []byte) { cs.Entitlements = string(data) }},
+	// NOTE: openssl pkcs7 -inform DER -in <data> -print_certs -text -noout
+	types.CSSLOT_CMS_SIGNATURE: {types.MAGIC_BLOBWRAPPER,
+		func(cs *CodeSignature, data []byte) { cs.CMSSignature = data }},
+	types.CSSLOT_ENTITLEMENTS_DER: {types.MAGIC_EMBEDDED_ENTITLEMENTS_DER,
+		func(cs *CodeSignature, data []byte) { cs.EntitlementsDER = data }},
+	types.CSSLOT_LAUNCH_CONSTRAINT_SELF: {types.MAGIC_EMBEDDED_LAUNCH_CONSTRAINT,
+		func(cs *CodeSignature, data []byte) { cs.LaunchConstraintsSelf = data }},
+	types.CSSLOT_LAUNCH_CONSTRAINT_PARENT: {types.MAGIC_EMBEDDED_LAUNCH_CONSTRAINT,
+		func(cs *CodeSignature, data []byte) { cs.LaunchConstraintsParent = data }},
+	types.CSSLOT_LAUNCH_CONSTRAINT_RESPONSIBLE: {types.MAGIC_EMBEDDED_LAUNCH_CONSTRAINT,
+		func(cs *CodeSignature, data []byte) { cs.LaunchConstraintsResponsible = data }},
+	types.CSSLOT_LIBRARY_CONSTRAINT: {types.MAGIC_EMBEDDED_LAUNCH_CONSTRAINT,
+		func(cs *CodeSignature, data []byte) { cs.LibraryConstraints = data }},
+}
+
+func readSlotData(r *bytes.Reader, index types.BlobIndex, magic types.Magic) ([]byte, error) {
+	hdr := types.BlobHeader{}
+	if err := binary.Read(r, binary.BigEndian, &hdr); err != nil {
 		return nil, err
 	}
-	if cd.BlobHeader.Magic != types.MAGIC_CODEDIRECTORY {
-		return nil, fmt.Errorf("invalid CSSLOT_(ALTERNATE_)CODEDIRECTORY blob magic: %#x", cd.BlobHeader.Magic)
+	if hdr.Magic != magic {
+		return nil, fmt.Errorf("invalid blob magic in slot %s: %s", index.Type, hdr.Magic)
 	}
-	if cd.BlobHeader.Length < uint32(binary.Size(cd.BlobHeader)) {
-		return nil, fmt.Errorf("invalid CodeDirectory length %d", cd.BlobHeader.Length)
+	return readPayload(r, hdr.Length, binary.Size(hdr), index.Offset)
+}
+
+// readPayload reads the rest of the total-byte blob at offset, whose header
+// has just been read from r.
+func readPayload(r *bytes.Reader, total uint32, headerSize int, offset uint32) ([]byte, error) {
+	if total < uint32(headerSize) {
+		return nil, fmt.Errorf("invalid blob length %d (header %d)", total, headerSize)
 	}
-	if uint64(offset)+uint64(cd.BlobHeader.Length) > uint64(maxSize) {
-		return nil, fmt.Errorf("CodeDirectory length %d exceeds code signature data", cd.BlobHeader.Length)
+	if uint64(offset)+uint64(total) > uint64(r.Size()) {
+		return nil, fmt.Errorf("blob length %d exceeds code signature data", total)
+	}
+	data := make([]byte, int(total)-headerSize)
+	if _, err := io.ReadFull(r, data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (cs *CodeSignature) parseRequirements(r *bytes.Reader, offset uint32) error {
+	var hdr types.RequirementsBlob
+	if err := binary.Read(r, binary.BigEndian, &hdr); err != nil {
+		return err
+	}
+	reqData, err := readPayload(r, hdr.Length, binary.Size(hdr), offset)
+	if err != nil {
+		return err
+	}
+	reqs, err := types.ParseRequirementSet(hdr, reqData)
+	if err != nil {
+		return fmt.Errorf("failed to parse CSSLOT_REQUIREMENTS: %w", err)
+	}
+	cs.Requirements = append(cs.Requirements, reqs...)
+	return nil
+}
+
+func parseCodeDirectory(r *bytes.Reader, offset uint32) (*types.CodeDirectory, error) {
+	var cd types.CodeDirectory
+	if err := readCodeDirectoryBlobHeader(r, &cd, offset); err != nil {
+		return nil, err
 	}
 	if err := binary.Read(r, binary.BigEndian, &cd.Header.CdEarliest); err != nil {
 		return nil, err
 	}
-	headoff, _ := r.Seek(0, io.SeekCurrent)
-	// Calculate the cdhashs
-	r.Seek(int64(offset), io.SeekStart)
-	cdData := make([]byte, cd.BlobHeader.Length)
-	if err := binary.Read(r, binary.LittleEndian, &cdData); err != nil {
+	warnUnsupportedVersion(&cd)
+	if err := readVersionedHeader(r, &cd); err != nil {
+		return nil, err
+	}
+	if err := checkHashSlots(&cd); err != nil {
 		return nil, err
 	}
 
+	r.Seek(int64(offset), io.SeekStart)
+	cdData := make([]byte, cd.BlobHeader.Length)
+	if _, err := io.ReadFull(r, cdData); err != nil {
+		return nil, err
+	}
+	cd.CDHash = cdHash(&cd, cdData)
+
+	if err := readCodeDirectoryData(r, &cd, offset); err != nil {
+		return nil, err
+	}
+	if err := readHashSlots(r, &cd, offset); err != nil {
+		return nil, err
+	}
+	return &cd, nil
+}
+
+func cdHash(cd *types.CodeDirectory, cdData []byte) string {
 	switch cd.Header.HashType {
 	case types.HASHTYPE_SHA1:
-		h := sha1.New()
-		h.Write(cdData)
-		cd.CDHash = fmt.Sprintf("%x", h.Sum(nil))
+		return fmt.Sprintf("%x", sha1.Sum(cdData))
 	case types.HASHTYPE_SHA256:
-		h := sha256.New()
-		h.Write(cdData)
-		cd.CDHash = fmt.Sprintf("%x", h.Sum(nil))
+		return fmt.Sprintf("%x", sha256.Sum256(cdData))
 	default:
-		cd.CDHash = fmt.Sprintf("unsupported code directory hash type %s, please notify author", cd.Header.HashType)
+		return fmt.Sprintf("unsupported code directory hash type %s, please notify author",
+			cd.Header.HashType)
 	}
+}
 
-	// Parse version
+func readCodeDirectoryBlobHeader(r *bytes.Reader, cd *types.CodeDirectory, offset uint32) error {
+	if err := binary.Read(r, binary.BigEndian, &cd.BlobHeader); err != nil {
+		return err
+	}
+	if cd.BlobHeader.Magic != types.MAGIC_CODEDIRECTORY {
+		return fmt.Errorf("invalid CSSLOT_(ALTERNATE_)CODEDIRECTORY blob magic: %#x",
+			cd.BlobHeader.Magic)
+	}
+	if cd.BlobHeader.Length < uint32(binary.Size(cd.BlobHeader)) {
+		return fmt.Errorf("invalid CodeDirectory length %d", cd.BlobHeader.Length)
+	}
+	if uint64(offset)+uint64(cd.BlobHeader.Length) > uint64(r.Size()) {
+		return fmt.Errorf("CodeDirectory length %d exceeds code signature data",
+			cd.BlobHeader.Length)
+	}
+	return nil
+}
+
+func warnUnsupportedVersion(cd *types.CodeDirectory) {
 	if cd.Header.Version < types.EARLIEST_VERSION {
 		fmt.Printf("unsupported type or version of signature: %#x (too old)\n", cd.Header.Version)
 	} else if cd.Header.Version > types.COMPATIBILITY_LIMIT {
 		fmt.Printf("unsupported type or version of signature: %#x (too new)\n", cd.Header.Version)
 	}
+}
 
-	// SUPPORTS_SCATTER
-	if cd.Header.Version >= types.SUPPORTS_SCATTER {
-		r.Seek(int64(headoff), io.SeekStart)
-		if err := binary.Read(r, binary.BigEndian, &cd.Header.CdScatter); err != nil {
-			return nil, err
+// readVersionedHeader reads the header fields that follow CdEarliest in cd's
+// version. Each version appends its fields to those of the version before it.
+func readVersionedHeader(r *bytes.Reader, cd *types.CodeDirectory) error {
+	hdr := &cd.Header
+	for _, part := range []struct {
+		supported bool
+		fields    any
+	}{
+		{hdr.Version >= types.SUPPORTS_SCATTER, &hdr.CdScatter},
+		{hdr.Version >= types.SUPPORTS_TEAMID, &hdr.CdTeamID},
+		{hdr.Version >= types.SUPPORTS_CODELIMIT64, &hdr.CdCodeLimit64},
+		{hdr.Version >= types.SUPPORTS_EXECSEG, &hdr.CdExecSeg},
+		{hdr.Version >= types.SUPPORTS_RUNTIME, &hdr.CdRuntime},
+		{hdr.Version >= types.SUPPORTS_LINKAGE, &hdr.CdLinkage},
+	} {
+		if !part.supported {
+			break
 		}
-		if cd.Header.ScatterOffset > 0 {
-			r.Seek(int64(offset+cd.Header.ScatterOffset), io.SeekStart)
-			if err := binary.Read(r, binary.BigEndian, &cd.Scatter); err != nil {
-				return nil, fmt.Errorf("failed to read SUPPORTS_SCATTER @ %#x: %v", offset+cd.Header.ScatterOffset, err)
-			}
-		}
-	}
-	// SUPPORTS_TEAMID
-	if cd.Header.Version >= types.SUPPORTS_TEAMID {
-		r.Seek(int64(headoff)+int64(binary.Size(cd.Header.CdScatter)), io.SeekStart)
-		if err := binary.Read(r, binary.BigEndian, &cd.Header.CdTeamID); err != nil {
-			return nil, err
-		}
-		if cd.Header.TeamOffset > 0 {
-			r.Seek(int64(offset+cd.Header.TeamOffset), io.SeekStart)
-			teamID, err := bufio.NewReader(r).ReadString('\x00')
-			if err != nil {
-				return nil, fmt.Errorf("failed to read SUPPORTS_TEAMID @ %#x: %v", offset+cd.Header.TeamOffset, err)
-			}
-			cd.TeamID = strings.Trim(teamID, "\x00")
+		if err := binary.Read(r, binary.BigEndian, part.fields); err != nil {
+			return err
 		}
 	}
-	// SUPPORTS_CODELIMIT64
-	if cd.Header.Version >= types.SUPPORTS_CODELIMIT64 {
-		r.Seek(int64(headoff)+
-			int64(binary.Size(cd.Header.CdScatter))+
-			int64(binary.Size(cd.Header.CdTeamID)), io.SeekStart)
-		if err := binary.Read(r, binary.BigEndian, &cd.Header.CdCodeLimit64); err != nil {
-			return nil, err
-		}
-		cd.CodeLimit = uint64(cd.Header.CodeLimit)
-		if cd.Header.CodeLimit64 > 0 {
-			cd.CodeLimit = cd.Header.CodeLimit64
+	if hdr.CodeLimit64 > 0 {
+		cd.CodeLimit = hdr.CodeLimit64
+	} else if hdr.Version >= types.SUPPORTS_CODELIMIT64 {
+		cd.CodeLimit = uint64(hdr.CodeLimit)
+	}
+	return nil
+}
+
+// checkHashSlots checks that cd's hash size matches its hash type and that its
+// special and code slots lie inside the directory.
+func checkHashSlots(cd *types.CodeDirectory) error {
+	if want := hashSize(cd); cd.Header.HashSize == 0 || cd.Header.HashSize != want {
+		return fmt.Errorf("invalid CodeDirectory hash size %d for hash type %s",
+			cd.Header.HashSize, cd.Header.HashType)
+	}
+
+	size, start := uint64(cd.Header.HashSize), uint64(cd.Header.HashOffset)
+	if special := uint64(cd.Header.NSpecialSlots) * size; special > start {
+		return fmt.Errorf("CodeDirectory has %d special slots (%d bytes) but hash offset %d",
+			cd.Header.NSpecialSlots, special, start)
+	}
+	if end := start + uint64(cd.Header.NCodeSlots)*size; end > uint64(cd.BlobHeader.Length) {
+		return fmt.Errorf("CodeDirectory has %d code slots ending at %d but length %d",
+			cd.Header.NCodeSlots, end, cd.BlobHeader.Length)
+	}
+	return nil
+}
+
+// hashSize returns the size that cd's hash type requires. An unknown type
+// requires no particular size.
+func hashSize(cd *types.CodeDirectory) uint8 {
+	switch cd.Header.HashType {
+	case types.HASHTYPE_SHA1:
+		return types.HASH_SIZE_SHA1
+	case types.HASHTYPE_SHA256:
+		return types.HASH_SIZE_SHA256
+	case types.HASHTYPE_SHA256_TRUNCATED:
+		return types.HASH_SIZE_SHA256_TRUNCATED
+	case types.HASHTYPE_SHA384:
+		return sha512.Size384
+	case types.HASHTYPE_SHA512:
+		return sha512.Size
+	default:
+		return cd.Header.HashSize
+	}
+}
+
+// readCodeDirectoryData reads the data that cd's header fields locate, other
+// than the hash slots. Fields that cd's version lacks are zero.
+func readCodeDirectoryData(r *bytes.Reader, cd *types.CodeDirectory, offset uint32) error {
+	if cd.Header.ScatterOffset > 0 {
+		r.Seek(int64(offset+cd.Header.ScatterOffset), io.SeekStart)
+		if err := binary.Read(r, binary.BigEndian, &cd.Scatter); err != nil {
+			return fmt.Errorf("failed to read SUPPORTS_SCATTER @ %#x: %v",
+				offset+cd.Header.ScatterOffset, err)
 		}
 	}
-	// SUPPORTS_EXECSEG
-	if cd.Header.Version >= types.SUPPORTS_EXECSEG {
-		r.Seek(int64(headoff)+
-			int64(binary.Size(cd.Header.CdScatter))+
-			int64(binary.Size(cd.Header.CdTeamID))+
-			int64(binary.Size(cd.Header.CdCodeLimit64)), io.SeekStart)
-		if err := binary.Read(r, binary.BigEndian, &cd.Header.CdExecSeg); err != nil {
-			return nil, err
+	var err error
+	if cd.Header.TeamOffset > 0 {
+		cd.TeamID, err = readCString(r, offset+cd.Header.TeamOffset)
+		if err != nil {
+			return fmt.Errorf("failed to read SUPPORTS_TEAMID @ %#x: %v",
+				offset+cd.Header.TeamOffset, err)
 		}
 	}
-	// SUPPORTS_RUNTIME
-	if cd.Header.Version >= types.SUPPORTS_RUNTIME {
-		r.Seek(int64(headoff)+
-			int64(binary.Size(cd.Header.CdScatter))+
-			int64(binary.Size(cd.Header.CdTeamID))+
-			int64(binary.Size(cd.Header.CdCodeLimit64))+
-			int64(binary.Size(cd.Header.CdExecSeg)), io.SeekStart)
-		if err := binary.Read(r, binary.BigEndian, &cd.Header.CdRuntime); err != nil {
-			return nil, err
-		}
-		cd.RuntimeVersion = cd.Header.Runtime.String()
-		if cd.Header.PreEncryptOffset > 0 {
-			r.Seek(int64(offset+cd.Header.PreEncryptOffset), io.SeekStart)
-			for i := uint8(0); i < uint8(cd.Header.NCodeSlots); i++ {
-				slot := make([]byte, cd.Header.HashSize)
-				if err := binary.Read(r, binary.BigEndian, &slot); err != nil {
-					return nil, fmt.Errorf("failed to read SUPPORTS_RUNTIME PreEncrypt hash slot #%d @ %#x: %v",
-						i, offset+cd.Header.PreEncryptOffset+uint32(i*cd.Header.HashSize), err)
-				}
-				cd.PreEncryptSlots = append(cd.PreEncryptSlots, slot)
-			}
-		}
+	if err := readRuntimeData(r, cd, offset); err != nil {
+		return err
 	}
-	// SUPPORTS_LINKAGE
-	if cd.Header.Version >= types.SUPPORTS_LINKAGE {
-		r.Seek(int64(headoff)+
-			int64(binary.Size(cd.Header.CdScatter))+
-			int64(binary.Size(cd.Header.CdTeamID))+
-			int64(binary.Size(cd.Header.CdCodeLimit64))+
-			int64(binary.Size(cd.Header.CdExecSeg))+
-			int64(binary.Size(cd.Header.CdRuntime)), io.SeekStart)
-		if err := binary.Read(r, binary.BigEndian, &cd.Header.CdLinkage); err != nil {
-			return nil, err
-		}
-		if cd.Header.LinkageOffset > 0 {
-			r.Seek(int64(offset+cd.Header.LinkageOffset), io.SeekStart)
-			cd.LinkageData = make([]byte, cd.Header.LinkageSize)
-			if err := binary.Read(r, binary.BigEndian, &cd.LinkageData); err != nil {
-				return nil, fmt.Errorf("failed to read SUPPORTS_LINKAGE @ %#x: %v", offset+cd.Header.LinkageOffset, err)
-			}
-			// TODO: what IS linkage
-		}
-	}
-	// Parse Indentity
-	r.Seek(int64(offset+cd.Header.IdentOffset), io.SeekStart)
-	id, err := bufio.NewReader(r).ReadString('\x00')
+	cd.ID, err = readCString(r, offset+cd.Header.IdentOffset)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read CodeDirectory ID at: %d: %v", offset+cd.Header.IdentOffset, err)
+		return fmt.Errorf("failed to read CodeDirectory ID at: %d: %v",
+			offset+cd.Header.IdentOffset, err)
 	}
-	cd.ID = strings.Trim(id, "\x00")
-	// Parse Special Slots
-	r.Seek(int64(offset+cd.Header.HashOffset-(cd.Header.NSpecialSlots*uint32(cd.Header.HashSize))), io.SeekStart)
-	for slot := cd.Header.NSpecialSlots; slot > 0; slot-- {
-		hash := make([]byte, cd.Header.HashSize)
-		if err := binary.Read(r, binary.BigEndian, &hash); err != nil {
-			return nil, err
+	return nil
+}
+
+func readCString(r *bytes.Reader, offset uint32) (string, error) {
+	r.Seek(int64(offset), io.SeekStart)
+	s, err := bufio.NewReader(r).ReadString('\x00')
+	if err != nil {
+		return "", err
+	}
+	return strings.Trim(s, "\x00"), nil
+}
+
+// readRuntimeData reads the pre-encryption hashes and linkage data.
+func readRuntimeData(r *bytes.Reader, cd *types.CodeDirectory, offset uint32) error {
+	if cd.Header.Version >= types.SUPPORTS_RUNTIME {
+		cd.RuntimeVersion = cd.Header.Runtime.String()
+	}
+	if cd.Header.PreEncryptOffset > 0 {
+		start := offset + cd.Header.PreEncryptOffset
+		r.Seek(int64(start), io.SeekStart)
+		for i := uint8(0); i < uint8(cd.Header.NCodeSlots); i++ {
+			slot := make([]byte, cd.Header.HashSize)
+			if _, err := io.ReadFull(r, slot); err != nil {
+				return fmt.Errorf(
+					"failed to read SUPPORTS_RUNTIME PreEncrypt hash slot #%d @ %#x: %v",
+					i, start+uint32(i)*uint32(cd.Header.HashSize), err)
+			}
+			cd.PreEncryptSlots = append(cd.PreEncryptSlots, slot)
 		}
-		sslot := types.SpecialSlot{
+	}
+	if cd.Header.LinkageOffset > 0 {
+		r.Seek(int64(offset+cd.Header.LinkageOffset), io.SeekStart)
+		cd.LinkageData = make([]byte, cd.Header.LinkageSize)
+		if _, err := io.ReadFull(r, cd.LinkageData); err != nil {
+			return fmt.Errorf("failed to read SUPPORTS_LINKAGE @ %#x: %v",
+				offset+cd.Header.LinkageOffset, err)
+		}
+		// TODO: what IS linkage
+	}
+	return nil
+}
+
+// readHashSlots reads the special slots and the code slots that follow them.
+// checkHashSlots must have accepted cd.
+func readHashSlots(r *bytes.Reader, cd *types.CodeDirectory, offset uint32) error {
+	hashSize := uint32(cd.Header.HashSize)
+	r.Seek(int64(offset+cd.Header.HashOffset-cd.Header.NSpecialSlots*hashSize), io.SeekStart)
+	for slot := cd.Header.NSpecialSlots; slot > 0; slot-- {
+		hash := make([]byte, hashSize)
+		if _, err := io.ReadFull(r, hash); err != nil {
+			return err
+		}
+		cd.SpecialSlots = append(cd.SpecialSlots, types.SpecialSlot{
 			Index: slot,
 			Hash:  hash,
-		}
-		if bytes.Equal(hash, make([]byte, cd.Header.HashSize)) { // empty hash
-			sslot.Desc = fmt.Sprintf("Special Slot   %d %-22v Not Bound", slot, types.SlotType(slot).String()+":")
-		} else if bytes.Equal(hash, types.EmptySha256ReqSlot) && sslot.Index == 2 && cd.Header.HashType == types.HASHTYPE_SHA256 {
-			sslot.Desc = fmt.Sprintf("Special Slot   %d %-22v Empty Requirement Set", slot, types.SlotType(slot).String()+":")
-		} else {
-			sslot.Desc = fmt.Sprintf("Special Slot   %d %-22v %x", slot, types.SlotType(slot).String()+":", hash)
-		}
-		cd.SpecialSlots = append(cd.SpecialSlots, sslot)
+			Desc:  specialSlotDesc(cd, slot, hash),
+		})
 	}
-	// Parse Slots
 	pageSize := uint32(1 << cd.Header.PageSize)
 	for slot := uint32(0); slot < cd.Header.NCodeSlots; slot++ {
-		hash := make([]byte, cd.Header.HashSize)
-		if err := binary.Read(r, binary.BigEndian, &hash); err != nil {
-			return nil, err
+		hash := make([]byte, hashSize)
+		if _, err := io.ReadFull(r, hash); err != nil {
+			return err
 		}
 		cslot := types.CodeSlot{
 			Index: slot,
 			Page:  slot * pageSize,
 			Hash:  hash,
 		}
-		if bytes.Equal(hash, types.NULL_PAGE_SHA256_HASH) && cd.Header.HashType == types.HASHTYPE_SHA256 {
+		if cd.Header.HashType == types.HASHTYPE_SHA256 &&
+			bytes.Equal(hash, types.NULL_PAGE_SHA256_HASH) {
 			cslot.Desc = fmt.Sprintf("Slot   %d (File page @0x%04X):\tNULL PAGE HASH", slot, cslot.Page)
 		} else {
 			cslot.Desc = fmt.Sprintf("Slot   %d (File page @0x%04X):\t%x", slot, cslot.Page, hash)
 		}
 		cd.CodeSlots = append(cd.CodeSlots, cslot)
 	}
+	return nil
+}
 
-	return &cd, nil
+func specialSlotDesc(cd *types.CodeDirectory, slot uint32, hash []byte) string {
+	name := types.SlotType(slot).String() + ":"
+	switch {
+	case bytes.Equal(hash, make([]byte, len(hash))): // empty hash
+		return fmt.Sprintf("Special Slot   %d %-22v Not Bound", slot, name)
+	case bytes.Equal(hash, types.EmptySha256ReqSlot) && slot == uint32(types.CSSLOT_REQUIREMENTS) &&
+		cd.Header.HashType == types.HASHTYPE_SHA256:
+		return fmt.Sprintf("Special Slot   %d %-22v Empty Requirement Set", slot, name)
+	default:
+		return fmt.Sprintf("Special Slot   %d %-22v %x", slot, name, hash)
+	}
 }
 
 type slotHashes struct {

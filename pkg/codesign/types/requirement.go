@@ -195,66 +195,36 @@ func getData(r *bytes.Reader) ([]byte, error) {
 	return data, nil
 }
 
+// matchFormats prints the match suffixes that carry a value.
+var matchFormats = map[matchOp]string{
+	matchEqual:        " = \"%s\"",
+	matchContains:     " ~ %s",
+	matchBeginsWith:   " = %s*",
+	matchEndsWith:     " = *%s",
+	matchLessThan:     " < %s",
+	matchGreaterThan:  " > %s",
+	matchLessEqual:    " <= %s",
+	matchGreaterEqual: " >= %s",
+}
+
 func getMatch(r *bytes.Reader) (string, error) {
 	var op matchOp
 	err := binary.Read(r, binary.BigEndian, &op)
 	if err != nil {
 		return "", err
 	}
-
-	switch op {
-	case matchExists:
+	if op == matchExists {
 		return " /* exists */", nil
-	case matchEqual:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf(" = \"%s\"", data), nil
-	case matchContains:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf(" ~ %s", data), nil
-	case matchBeginsWith:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf(" = %s*", data), nil
-	case matchEndsWith:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf(" = *%s", data), nil
-	case matchLessThan:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf(" < %s", data), nil
-	case matchGreaterThan:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf(" >= %s", data), nil
-	case matchLessEqual:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf(" <= %s", data), nil
-	case matchGreaterEqual:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf(" > %s", data), nil
 	}
-	return "", fmt.Errorf("MATCH OPCODE %d NOT UNDERSTOOD", op)
+	format, ok := matchFormats[op]
+	if !ok {
+		return "", fmt.Errorf("MATCH OPCODE %d NOT UNDERSTOOD", op)
+	}
+	data, err := getData(r)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(format, data), nil
 }
 
 const (

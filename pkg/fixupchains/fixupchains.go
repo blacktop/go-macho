@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -19,10 +20,9 @@ var ErrNoFixupAtOffset = errors.New("no fixup found at offset")
 // NewChainedFixups creates a new DyldChainedFixups instance
 func NewChainedFixups(lcdat *bytes.Reader, sr *types.MachoReader, bo binary.ByteOrder) *DyldChainedFixups {
 	return &DyldChainedFixups{
-		r:      lcdat,
-		sr:     *sr,
-		bo:     bo,
-		fixups: make(map[uint64]Fixup),
+		r:  lcdat,
+		sr: *sr,
+		bo: bo,
 	}
 }
 
@@ -40,45 +40,11 @@ func (dcf *DyldChainedFixups) Parse() (*DyldChainedFixups, error) {
 		return dcf, nil
 	}
 
-	if dcf.fixups == nil {
-		dcf.fixups = make(map[uint64]Fixup)
-	} else {
-		for k := range dcf.fixups {
-			delete(dcf.fixups, k)
-		}
-	}
-	for idx := range dcf.Starts {
-		if len(dcf.Starts[idx].Fixups) > 0 {
-			dcf.Starts[idx].Fixups = dcf.Starts[idx].Fixups[:0]
-		}
-	}
-
-	for segIdx, start := range dcf.Starts {
-		if start.PageStarts == nil || start.PageCount == 0 {
-			continue
-		}
-
-		for pageIndex := uint16(0); pageIndex < start.PageCount; pageIndex++ {
-			offsetInPage := start.PageStarts[pageIndex]
-			if offsetInPage == DYLD_CHAINED_PTR_START_NONE {
-				continue
-			}
-			if offsetInPage&DYLD_CHAINED_PTR_START_MULTI != 0 {
-				overflowIndex := offsetInPage & ^DYLD_CHAINED_PTR_START_MULTI
-				chainEnd := false
-				for !chainEnd {
-					chainEnd = (start.PageStarts[overflowIndex] & DYLD_CHAINED_PTR_START_LAST) != 0
-					offsetInPage = start.PageStarts[overflowIndex] & ^DYLD_CHAINED_PTR_START_LAST
-					if err := dcf.walkDcFixupChain(segIdx, pageIndex, offsetInPage); err != nil {
-						return nil, err
-					}
-					overflowIndex++
-				}
-				continue
-			}
-			if err := dcf.walkDcFixupChain(segIdx, pageIndex, offsetInPage); err != nil {
-				return nil, err
-			}
+	dcf.fixups = make(map[uint64]Fixup)
+	for segIdx := range dcf.Starts {
+		dcf.Starts[segIdx].Fixups = dcf.Starts[segIdx].Fixups[:0]
+		if err := dcf.walkSegmentChains(segIdx); err != nil {
+			return nil, err
 		}
 	}
 
@@ -87,48 +53,83 @@ func (dcf *DyldChainedFixups) Parse() (*DyldChainedFixups, error) {
 	return dcf, nil
 }
 
+func (dcf *DyldChainedFixups) walkSegmentChains(segIdx int) error {
+	start := &dcf.Starts[segIdx]
+	if start.PageStarts == nil {
+		return nil
+	}
+	for pageIndex := uint16(0); pageIndex < start.PageCount; pageIndex++ {
+		chainStarts, err := start.pageChainStarts(int(pageIndex))
+		if err != nil {
+			return fmt.Errorf("segment %d page %d: %w", segIdx, pageIndex, err)
+		}
+		for _, chainStart := range chainStarts {
+			offsetInPage := chainStart &^ DYLD_CHAINED_PTR_START_LAST
+			if err := dcf.walkDcFixupChain(segIdx, pageIndex, offsetInPage); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// pageChainStarts returns the entries of PageStarts that hold the page's chain
+// starts. Several starts lie past the entries of the pages themselves, and the
+// last of them has DYLD_CHAINED_PTR_START_LAST set.
+func (s *DyldChainedStarts) pageChainStarts(pageIndex int) ([]DCPtrStart, error) {
+	pageStart := s.PageStarts[pageIndex]
+	if pageStart == DYLD_CHAINED_PTR_START_NONE {
+		return nil, nil
+	}
+	if !pageStart.isMulti() {
+		return s.PageStarts[pageIndex : pageIndex+1], nil
+	}
+	first := int(pageStart &^ DYLD_CHAINED_PTR_START_MULTI)
+	if first < int(s.PageCount) {
+		return nil, fmt.Errorf("chain starts index %d is inside the entries of the %d pages",
+			first, s.PageCount)
+	}
+	if first >= len(s.PageStarts) {
+		return nil, fmt.Errorf("chain starts index %d is outside the %d page starts",
+			first, len(s.PageStarts))
+	}
+	for i, chainStart := range s.PageStarts[first:] {
+		if chainStart&DYLD_CHAINED_PTR_START_LAST != 0 {
+			return s.PageStarts[first : first+i+1], nil
+		}
+	}
+	return nil, fmt.Errorf("chain starts at index %d have no last entry in the %d page starts",
+		first, len(s.PageStarts))
+}
+
 // ParseStarts parses the DyldChainedStartsInSegment(s)
 func (dcf *DyldChainedFixups) ParseStarts() error {
 	if dcf.metadataParsed {
 		return nil
 	}
 
+	dcf.r.Seek(0, io.SeekStart) // a failed parse can leave the reader anywhere
 	if err := binary.Read(dcf.r, dcf.bo, &dcf.DyldChainedFixupsHeader); err != nil {
 		return err
 	}
-
-	if _, err := dcf.r.Seek(int64(dcf.StartsOffset), io.SeekStart); err != nil {
-		return fmt.Errorf("failed to seek to starts offset %d: %v", dcf.StartsOffset, err)
-	}
-
-	var segCount uint32
-	if err := binary.Read(dcf.r, dcf.bo, &segCount); err != nil {
+	segInfoOffsets, err := dcf.readSegInfoOffsets()
+	if err != nil {
 		return err
 	}
 
-	dcf.Starts = make([]DyldChainedStarts, segCount)
-	segInfoOffsets := make([]uint32, segCount)
-	if err := binary.Read(dcf.r, dcf.bo, &segInfoOffsets); err != nil {
-		return err
-	}
-
+	dcf.Starts = make([]DyldChainedStarts, len(segInfoOffsets))
+	var startsSize int64
 	for segIdx, segInfoOffset := range segInfoOffsets {
-		if segInfoOffset == 0 {
-			continue
-		}
-
-		if _, err := dcf.r.Seek(int64(dcf.StartsOffset+segInfoOffset), io.SeekStart); err != nil {
-			return fmt.Errorf("failed to seek to starts offset %d: %v", dcf.StartsOffset+segInfoOffset, err)
-		}
-		if err := binary.Read(dcf.r, dcf.bo, &dcf.Starts[segIdx].DyldChainedStartsInSegment); err != nil {
+		start := &dcf.Starts[segIdx]
+		if err := dcf.parseSegmentStarts(start, segInfoOffset); err != nil {
 			return err
 		}
-
-		dcf.Starts[segIdx].PageStarts = make([]DCPtrStart, dcf.Starts[segIdx].PageCount)
-		if err := binary.Read(dcf.r, dcf.bo, &dcf.Starts[segIdx].PageStarts); err != nil {
-			return err
+		// Each segment has its own page starts, so together they fit in the payload.
+		startsSize += int64(binary.Size(start.PageStarts))
+		if startsSize > dcf.r.Size() {
+			return fmt.Errorf("page starts of the first %d segments take %d bytes of the "+
+				"%d-byte payload", segIdx+1, startsSize, dcf.r.Size())
 		}
-
 		if dcf.PointerFormat == 0 {
 			dcf.PointerFormat = dcf.Starts[segIdx].PointerFormat
 		}
@@ -138,6 +139,66 @@ func (dcf *DyldChainedFixups) ParseStarts() error {
 	dcf.segmentIndex = nil
 
 	return nil
+}
+
+// readSegInfoOffsets reads the dyld_chained_starts_in_image: each segment's
+// offset from it to the segment's starts.
+func (dcf *DyldChainedFixups) readSegInfoOffsets() ([]uint32, error) {
+	if _, err := dcf.r.Seek(int64(dcf.StartsOffset), io.SeekStart); err != nil {
+		return nil, fmt.Errorf("failed to seek to starts offset %d: %v", dcf.StartsOffset, err)
+	}
+	var segCount uint32
+	if err := binary.Read(dcf.r, dcf.bo, &segCount); err != nil {
+		return nil, err
+	}
+	segInfoOffsets := make([]uint32, segCount)
+	if err := binary.Read(dcf.r, dcf.bo, &segInfoOffsets); err != nil {
+		return nil, err
+	}
+	return segInfoOffsets, nil
+}
+
+// parseSegmentStarts reads a dyld_chained_starts_in_segment. PageStarts gets
+// the page_start[] entry of each page and then, if a page is a
+// DYLD_CHAINED_PTR_START_MULTI one, the chain_starts[] entries that such pages
+// index in the same array.
+func (dcf *DyldChainedFixups) parseSegmentStarts(
+	start *DyldChainedStarts, segInfoOffset uint32,
+) error {
+	if segInfoOffset == 0 { // the segment has no fixups
+		return nil
+	}
+	if _, err := dcf.r.Seek(int64(dcf.StartsOffset+segInfoOffset), io.SeekStart); err != nil {
+		return fmt.Errorf("failed to seek to starts offset %d: %v",
+			dcf.StartsOffset+segInfoOffset, err)
+	}
+	if err := binary.Read(dcf.r, dcf.bo, &start.DyldChainedStartsInSegment); err != nil {
+		return err
+	}
+
+	start.PageStarts = make([]DCPtrStart, start.PageCount)
+	if err := binary.Read(dcf.r, dcf.bo, &start.PageStarts); err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(start.PageStarts, DCPtrStart.isMulti) {
+		return nil
+	}
+	// Size covers the overflow entries; PageCount does not.
+	const entrySize = 2
+	size := int(start.Size) - binary.Size(start.DyldChainedStartsInSegment) -
+		binary.Size(start.PageStarts)
+	overflow := make([]DCPtrStart, max(0, min(size, dcf.r.Len()))/entrySize)
+	if err := binary.Read(dcf.r, dcf.bo, &overflow); err != nil {
+		return err
+	}
+	start.PageStarts = append(start.PageStarts, overflow...)
+	return nil
+}
+
+// isMulti reports whether a page_start[] entry is the index of the page's first
+// chain start, rather than its only chain start.
+func (s DCPtrStart) isMulti() bool {
+	return s != DYLD_CHAINED_PTR_START_NONE && s&DYLD_CHAINED_PTR_START_MULTI != 0
 }
 
 // ResetSegmentIndex invalidates the cached segment lookup index so it can be rebuilt.
@@ -352,296 +413,63 @@ func (dcf *DyldChainedFixups) decodeRebaseTarget(
 		return 0, fmt.Errorf("pointer format %d not supported for rebase lookups", format)
 	}
 }
+
 func (dcf *DyldChainedFixups) walkDcFixupChain(segIdx int, pageIndex uint16, offsetInPage DCPtrStart) error {
-
-	var dcPtr uint32
-	var dcPtr64 uint64
-	var next uint64
-
-	chainEnd := false
-	segOffset := dcf.Starts[segIdx].SegmentOffset
-	pageContentStart := segOffset + uint64(pageIndex)*uint64(dcf.Starts[segIdx].PageSize)
-
-	pointerFormat := dcf.Starts[segIdx].PointerFormat
-	step, ok := stride(pointerFormat)
+	start := &dcf.Starts[segIdx]
+	step, ok := stride(start.PointerFormat)
 	if !ok {
-		return fmt.Errorf("unsupported pointer chain format: %d", pointerFormat)
+		return fmt.Errorf("unsupported pointer chain format: %d", start.PointerFormat)
 	}
 
-	for !chainEnd {
-		fixupLocation := pageContentStart + uint64(offsetInPage) + next
-		if _, err := dcf.sr.Seek(int64(fixupLocation), io.SeekStart); err != nil {
-			return fmt.Errorf("failed to seek to fixup location %d: %v", fixupLocation, err)
+	pageContentStart := start.SegmentOffset + uint64(pageIndex)*uint64(start.PageSize)
+	fixupLocation := pageContentStart + uint64(offsetInPage)
+	for {
+		raw, err := dcf.readRawPointer(start.PointerFormat, fixupLocation)
+		if err != nil {
+			return err
 		}
+		if err := dcf.addFixup(start, raw, fixupLocation); err != nil {
+			return err
+		}
+		next := chainNext(start.PointerFormat, raw)
+		if next == 0 {
+			return nil
+		}
+		fixupLocation += next * step
+	}
+}
 
-		switch pointerFormat {
-		case DYLD_CHAINED_PTR_32:
-			if err := binary.Read(dcf.sr, dcf.bo, &dcPtr); err != nil {
-				return err
-			}
-			if Generic32IsBind(dcPtr) {
-				bind := DyldChainedPtr32Bind{Pointer: dcPtr, Fixup: fixupLocation}
-				if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-					bind.Import = dcf.Imports[ord].Name
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, bind)
-			} else {
-				rebase := DyldChainedPtr32Rebase{
-					Pointer: dcPtr,
-					Fixup:   fixupLocation,
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, rebase)
-				dcf.fixups[rebase.Target()] = rebase
-			}
-			if Generic32Next(dcPtr) == 0 {
-				chainEnd = true
-			}
-			next += Generic32Next(dcPtr) * step
-		case DYLD_CHAINED_PTR_32_CACHE:
-			if err := binary.Read(dcf.sr, dcf.bo, &dcPtr); err != nil {
-				return err
-			}
-			rebase := DyldChainedPtr32CacheRebase{
-				Pointer: dcPtr,
-				Fixup:   fixupLocation,
-			}
-			dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, rebase)
-			dcf.fixups[rebase.Target()] = rebase
-			if Generic32Next(dcPtr) == 0 {
-				chainEnd = true
-			}
-			next += Generic32Next(dcPtr) * step
-		case DYLD_CHAINED_PTR_32_FIRMWARE:
-			if err := binary.Read(dcf.sr, dcf.bo, &dcPtr); err != nil {
-				return err
-			}
-			rebase := DyldChainedPtr32FirmwareRebase{
-				Pointer: dcPtr,
-				Fixup:   fixupLocation,
-			}
-			dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, rebase)
-			dcf.fixups[rebase.Target()] = rebase
-			if Generic32Next(dcPtr) == 0 {
-				chainEnd = true
-			}
-			next += Generic32Next(dcPtr) * step
-		case DYLD_CHAINED_PTR_64: // target is vmaddr
-			if err := binary.Read(dcf.sr, dcf.bo, &dcPtr64); err != nil {
-				return err
-			}
-			if Generic64IsBind(dcPtr64) {
-				bind := DyldChainedPtr64Bind{Pointer: dcPtr64, Fixup: fixupLocation}
-				if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-					bind.Import = dcf.Imports[ord].Name
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, bind)
-			} else {
-				rebase := DyldChainedPtr64Rebase{
-					Pointer: dcPtr64,
-					Fixup:   fixupLocation,
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, rebase)
-				dcf.fixups[rebase.Target()] = rebase
-			}
-			if Generic64Next(dcPtr64) == 0 {
-				chainEnd = true
-			}
-			next += Generic64Next(dcPtr64) * step
-		case DYLD_CHAINED_PTR_64_OFFSET: // target is vm offset
-			if err := binary.Read(dcf.sr, dcf.bo, &dcPtr64); err != nil {
-				return err
-			}
-			// NOTE: the fixup-chains.h seems to indicate that DYLD_CHAINED_PTR_64_OFFSET is a rebase, but can also be a bind
-			if Generic64IsBind(dcPtr64) {
-				bind := DyldChainedPtr64Bind{Pointer: dcPtr64, Fixup: fixupLocation}
-				if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-					bind.Import = dcf.Imports[ord].Name
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, bind)
-			} else {
-				rebase := DyldChainedPtr64RebaseOffset{
-					Pointer: dcPtr64,
-					Fixup:   fixupLocation,
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, rebase)
-				dcf.fixups[rebase.Target()] = rebase
-			}
-			if Generic64Next(dcPtr64) == 0 {
-				chainEnd = true
-			}
-			next += Generic64Next(dcPtr64) * step
-		case DYLD_CHAINED_PTR_64_KERNEL_CACHE:
-			if err := binary.Read(dcf.sr, dcf.bo, &dcPtr64); err != nil {
-				return err
-			}
-			rebase := DyldChainedPtr64KernelCacheRebase{
-				Pointer: dcPtr64,
-				Fixup:   fixupLocation,
-			}
-			dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, rebase)
-			dcf.fixups[rebase.Target()] = rebase
-			if Generic64Next(dcPtr64) == 0 {
-				chainEnd = true
-			}
-			next += Generic64Next(dcPtr64) * step
-		case DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE: // stride 1, x86_64 kernel caches
-			if err := binary.Read(dcf.sr, dcf.bo, &dcPtr64); err != nil {
-				return err
-			}
-			rebase := DyldChainedPtr64KernelCacheRebase{
-				Pointer: dcPtr64,
-				Fixup:   fixupLocation,
-			}
-			dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, rebase)
-			dcf.fixups[rebase.Target()] = rebase
-			if Generic64Next(dcPtr64) == 0 {
-				chainEnd = true
-			}
-			next += Generic64Next(dcPtr64) * step
-		case DYLD_CHAINED_PTR_ARM64E_KERNEL: // stride 4, unauth target is vm offset
-			if err := binary.Read(dcf.sr, dcf.bo, &dcPtr64); err != nil {
-				return err
-			}
-			if !DcpArm64eIsBind(dcPtr64) && !DcpArm64eIsAuth(dcPtr64) {
-				rebase := DyldChainedPtrArm64eRebase{
-					Pointer: dcPtr64,
-					Fixup:   fixupLocation,
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, rebase)
-				dcf.fixups[rebase.Target()] = rebase
-			} else if DcpArm64eIsBind(dcPtr64) && !DcpArm64eIsAuth(dcPtr64) {
-				bind := DyldChainedPtrArm64eBind{Pointer: dcPtr64, Fixup: fixupLocation}
-				if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-					bind.Import = dcf.Imports[ord].Name
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, bind)
-			} else if !DcpArm64eIsBind(dcPtr64) && DcpArm64eIsAuth(dcPtr64) {
-				authRebase := DyldChainedPtrArm64eAuthRebase{
-					Pointer: dcPtr64,
-					Fixup:   fixupLocation,
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, authRebase)
-				dcf.fixups[authRebase.Target()] = authRebase
-			} else {
-				bind := DyldChainedPtrArm64eAuthBind{Pointer: dcPtr64, Fixup: fixupLocation}
-				if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-					bind.Import = dcf.Imports[ord].Name
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, bind)
-			}
-			if DcpArm64eNext(dcPtr64) == 0 {
-				chainEnd = true
-			}
-			next += DcpArm64eNext(dcPtr64) * step
-		case DYLD_CHAINED_PTR_ARM64E_FIRMWARE: // stride 4, unauth target is vmaddr
-			if err := binary.Read(dcf.sr, dcf.bo, &dcPtr64); err != nil {
-				return err
-			}
-			if !DcpArm64eIsBind(dcPtr64) && !DcpArm64eIsAuth(dcPtr64) {
-				rebase := DyldChainedPtrArm64eRebase{
-					Pointer: dcPtr64,
-					Fixup:   fixupLocation,
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, rebase)
-				dcf.fixups[rebase.Target()] = rebase
-			} else if DcpArm64eIsBind(dcPtr64) && !DcpArm64eIsAuth(dcPtr64) {
-				bind := DyldChainedPtrArm64eBind{Pointer: dcPtr64, Fixup: fixupLocation}
-				if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-					bind.Import = dcf.Imports[ord].Name
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, bind)
-			} else if !DcpArm64eIsBind(dcPtr64) && DcpArm64eIsAuth(dcPtr64) {
-				authRebase := DyldChainedPtrArm64eAuthRebase{
-					Pointer: dcPtr64,
-					Fixup:   fixupLocation,
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, authRebase)
-				dcf.fixups[authRebase.Target()] = authRebase
-			} else {
-				bind := DyldChainedPtrArm64eAuthBind{Pointer: dcPtr64, Fixup: fixupLocation}
-				if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-					bind.Import = dcf.Imports[ord].Name
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, bind)
-			}
-			if DcpArm64eNext(dcPtr64) == 0 {
-				chainEnd = true
-			}
-			next += DcpArm64eNext(dcPtr64) * step
-		case DYLD_CHAINED_PTR_ARM64E: // stride 8, unauth target is vmaddr
-			fallthrough
-		case DYLD_CHAINED_PTR_ARM64E_USERLAND: // stride 8, unauth target is vm offset
-			if err := binary.Read(dcf.sr, dcf.bo, &dcPtr64); err != nil {
-				return err
-			}
-			if !DcpArm64eIsBind(dcPtr64) && !DcpArm64eIsAuth(dcPtr64) {
-				rebase := DyldChainedPtrArm64eRebase{
-					Pointer: dcPtr64,
-					Fixup:   fixupLocation,
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, rebase)
-				dcf.fixups[rebase.Target()] = rebase
-			} else if DcpArm64eIsBind(dcPtr64) && !DcpArm64eIsAuth(dcPtr64) {
-				bind := DyldChainedPtrArm64eBind{Pointer: dcPtr64, Fixup: fixupLocation}
-				if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-					bind.Import = dcf.Imports[ord].Name
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, bind)
-			} else if !DcpArm64eIsBind(dcPtr64) && DcpArm64eIsAuth(dcPtr64) {
-				authRebase := DyldChainedPtrArm64eAuthRebase{
-					Pointer: dcPtr64,
-					Fixup:   fixupLocation,
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, authRebase)
-				dcf.fixups[authRebase.Target()] = authRebase
-			} else {
-				bind := DyldChainedPtrArm64eAuthBind{Pointer: dcPtr64, Fixup: fixupLocation}
-				if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-					bind.Import = dcf.Imports[ord].Name
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, bind)
-			}
-			if DcpArm64eNext(dcPtr64) == 0 {
-				chainEnd = true
-			}
-			next += DcpArm64eNext(dcPtr64) * step
-		case DYLD_CHAINED_PTR_ARM64E_USERLAND24: // stride 8, unauth target is vm offset, 24-bit bind
-			if err := binary.Read(dcf.sr, dcf.bo, &dcPtr64); err != nil {
-				return err
-			}
-			if !DcpArm64eIsBind(dcPtr64) && !DcpArm64eIsAuth(dcPtr64) {
-				rebase := DyldChainedPtrArm64eRebase{
-					Pointer: dcPtr64,
-					Fixup:   fixupLocation,
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, rebase)
-				dcf.fixups[rebase.Target()] = rebase
-			} else if DcpArm64eIsBind(dcPtr64) && DcpArm64eIsAuth(dcPtr64) {
-				bind := DyldChainedPtrArm64eAuthBind24{Pointer: dcPtr64, Fixup: fixupLocation}
-				bind.Import = dcf.Imports[bind.Ordinal()].Name
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, bind)
-			} else if !DcpArm64eIsBind(dcPtr64) && DcpArm64eIsAuth(dcPtr64) {
-				authRebase := DyldChainedPtrArm64eAuthRebase{
-					Pointer: dcPtr64,
-					Fixup:   fixupLocation,
-				}
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, authRebase)
-				dcf.fixups[authRebase.Target()] = authRebase
-			} else if DcpArm64eIsBind(dcPtr64) && !DcpArm64eIsAuth(dcPtr64) {
-				bind := DyldChainedPtrArm64eBind24{Pointer: dcPtr64, Fixup: fixupLocation}
-				bind.Import = dcf.Imports[bind.Ordinal()].Name
-				dcf.Starts[segIdx].Fixups = append(dcf.Starts[segIdx].Fixups, bind)
-			}
-			if DcpArm64eNext(dcPtr64) == 0 {
-				chainEnd = true
-			}
-			next += DcpArm64eNext(dcPtr64) * step
-		default:
-			return fmt.Errorf("unknown pointer format %#04X", dcf.Starts[segIdx].PointerFormat)
+// addFixup records the fixup that raw encodes, and indexes rebases by target.
+func (dcf *DyldChainedFixups) addFixup(start *DyldChainedStarts, raw, fixupLocation uint64) error {
+	fixup, err := dcf.decodeFixup(start.PointerFormat, raw, fixupLocation)
+	if err != nil {
+		return err
+	}
+	if start.PointerFormat == DYLD_CHAINED_PTR_ARM64E_USERLAND24 {
+		if bind, ok := fixup.(Bind); ok && bind.Ordinal() >= uint64(len(dcf.Imports)) {
+			return fmt.Errorf("import ordinal %d of the bind at %#x is outside the %d imports",
+				bind.Ordinal(), fixupLocation, len(dcf.Imports))
 		}
 	}
-
+	start.Fixups = append(start.Fixups, fixup)
+	if rebase, ok := fixup.(Rebase); ok {
+		dcf.fixups[rebase.Target()] = fixup
+	}
 	return nil
+}
+
+// chainNext returns the distance to the next fixup in strides, or 0 at the end
+// of the chain.
+func chainNext(format DCPtrKind, raw uint64) uint64 {
+	switch format {
+	case DYLD_CHAINED_PTR_32, DYLD_CHAINED_PTR_32_CACHE, DYLD_CHAINED_PTR_32_FIRMWARE:
+		return Generic32Next(uint32(raw))
+	case DYLD_CHAINED_PTR_64, DYLD_CHAINED_PTR_64_OFFSET, DYLD_CHAINED_PTR_64_KERNEL_CACHE,
+		DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE:
+		return Generic64Next(raw)
+	default:
+		return DcpArm64eNext(raw)
+	}
 }
 
 func (dcf *DyldChainedFixups) readRawPointer(format DCPtrKind, offset uint64) (uint64, error) {
@@ -866,10 +694,6 @@ func (dcf *DyldChainedFixups) LookupByTarget(targetOffset uint64) []Fixup {
 		}
 	}
 
-	if dcf.fixups == nil {
-		return nil
-	}
-
 	// For now, return single fixup as slice for compatibility
 	if f, ok := dcf.fixups[targetOffset]; ok {
 		return []Fixup{f}
@@ -943,6 +767,12 @@ func (dcf *DyldChainedFixups) GetFixupAtOffset(offset uint64) (Fixup, error) {
 		return nil, ErrNoFixupAtOffset
 	}
 
+	return dcf.findFixup(start, offset)
+}
+
+// findFixup returns the fixup at offset, which must lie in start's segment, or
+// ErrNoFixupAtOffset if no chain on its page reaches it.
+func (dcf *DyldChainedFixups) findFixup(start *DyldChainedStarts, offset uint64) (Fixup, error) {
 	// Check if this offset is properly aligned for the pointer format
 	pointerSize := uint64(pointerSize(start.PointerFormat))
 	if offset%pointerSize != 0 {
@@ -965,31 +795,18 @@ func (dcf *DyldChainedFixups) GetFixupAtOffset(offset uint64) (Fixup, error) {
 		return nil, ErrNoFixupAtOffset
 	}
 
-	// Now we need to check if this specific offset is actually part of a chain
-	// We'll do this by checking if it's reachable from any chain start on this page
-	if pageStart&DYLD_CHAINED_PTR_START_MULTI != 0 {
-		// Multiple starts in page - check each one
-		overflowIndex := pageStart & ^DYLD_CHAINED_PTR_START_MULTI
-		for {
-			chainEnd := (start.PageStarts[overflowIndex] & DYLD_CHAINED_PTR_START_LAST) != 0
-			chainStart := start.PageStarts[overflowIndex] & ^DYLD_CHAINED_PTR_START_LAST
-
-			if found, fixup, err := dcf.checkChainForOffset(start, pageContentStart, uint64(chainStart), offsetInPage); err != nil {
-				return nil, err
-			} else if found {
-				return fixup, nil
-			}
-
-			if chainEnd {
-				break
-			}
-			overflowIndex++
-		}
-	} else {
-		// Single chain start in page
-		if found, fixup, err := dcf.checkChainForOffset(start, pageContentStart, uint64(pageStart), offsetInPage); err != nil {
+	chainStarts, err := start.pageChainStarts(int(pageIndex))
+	if err != nil {
+		return nil, fmt.Errorf("segment page %d: %w", pageIndex, err)
+	}
+	for _, chainStart := range chainStarts {
+		chainOffset := uint64(chainStart &^ DYLD_CHAINED_PTR_START_LAST)
+		found, fixup, err := dcf.checkChainForOffset(
+			start, pageContentStart, chainOffset, offsetInPage)
+		if err != nil {
 			return nil, err
-		} else if found {
+		}
+		if found {
 			return fixup, nil
 		}
 	}
@@ -1007,34 +824,17 @@ func (dcf *DyldChainedFixups) checkChainForOffset(start *DyldChainedStarts, page
 	}
 
 	for {
-		// Check if we've reached our target offset
-		if currentOffset == targetOffsetInPage {
-			// Read and decode the fixup at this location
-			fixupLocation := pageContentStart + currentOffset
-			fixup, err := dcf.readAndDecodeFixup(start.PointerFormat, fixupLocation)
-			return true, fixup, err
-		}
-
-		// Read the current pointer to get the next offset
 		fixupLocation := pageContentStart + currentOffset
 		raw, err := dcf.readRawPointer(start.PointerFormat, fixupLocation)
 		if err != nil {
-			return false, nil, fmt.Errorf("failed to read pointer at %#x: %w", fixupLocation, err)
+			return false, nil, err
+		}
+		if currentOffset == targetOffsetInPage {
+			fixup, err := dcf.decodeFixup(start.PointerFormat, raw, fixupLocation)
+			return true, fixup, err
 		}
 
-		// Calculate next offset based on pointer format
-		var next uint64
-		switch start.PointerFormat {
-		case DYLD_CHAINED_PTR_32, DYLD_CHAINED_PTR_32_CACHE, DYLD_CHAINED_PTR_32_FIRMWARE:
-			next = Generic32Next(uint32(raw))
-		case DYLD_CHAINED_PTR_64, DYLD_CHAINED_PTR_64_OFFSET, DYLD_CHAINED_PTR_64_KERNEL_CACHE, DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE:
-			next = Generic64Next(raw)
-		case DYLD_CHAINED_PTR_ARM64E, DYLD_CHAINED_PTR_ARM64E_USERLAND, DYLD_CHAINED_PTR_ARM64E_USERLAND24,
-			DYLD_CHAINED_PTR_ARM64E_KERNEL, DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
-			next = DcpArm64eNext(raw)
-		default:
-			return false, nil, fmt.Errorf("unsupported pointer format %d", start.PointerFormat)
-		}
+		next := chainNext(start.PointerFormat, raw)
 
 		// If next is 0, we've reached the end of the chain
 		if next == 0 {
@@ -1053,134 +853,82 @@ func (dcf *DyldChainedFixups) checkChainForOffset(start *DyldChainedStarts, page
 	return false, nil, nil
 }
 
-// readAndDecodeFixup reads the raw pointer at the given location and decodes it into the appropriate Fixup type.
-func (dcf *DyldChainedFixups) readAndDecodeFixup(format DCPtrKind, fixupLocation uint64) (Fixup, error) {
-	raw, err := dcf.readRawPointer(format, fixupLocation)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read raw pointer: %w", err)
-	}
-
-	// Decode based on pointer format
+// decodeFixup decodes raw into the Fixup type for its pointer format. A bind
+// whose ordinal is outside the imports has no import name.
+func (dcf *DyldChainedFixups) decodeFixup(
+	format DCPtrKind, raw, fixupLocation uint64,
+) (Fixup, error) {
 	switch format {
 	case DYLD_CHAINED_PTR_32:
-		ptr32 := uint32(raw)
-		if Generic32IsBind(ptr32) {
-			bind := DyldChainedPtr32Bind{Pointer: ptr32, Fixup: fixupLocation}
-			if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-				bind.Import = dcf.Imports[ord].Name
-			}
+		if Generic32IsBind(uint32(raw)) {
+			bind := DyldChainedPtr32Bind{Pointer: uint32(raw), Fixup: fixupLocation}
+			bind.Import = dcf.importName(bind.Ordinal())
 			return bind, nil
 		}
-		return DyldChainedPtr32Rebase{Pointer: ptr32, Fixup: fixupLocation}, nil
-
+		return DyldChainedPtr32Rebase{Pointer: uint32(raw), Fixup: fixupLocation}, nil
 	case DYLD_CHAINED_PTR_32_CACHE:
 		return DyldChainedPtr32CacheRebase{Pointer: uint32(raw), Fixup: fixupLocation}, nil
-
 	case DYLD_CHAINED_PTR_32_FIRMWARE:
 		return DyldChainedPtr32FirmwareRebase{Pointer: uint32(raw), Fixup: fixupLocation}, nil
-
-	case DYLD_CHAINED_PTR_64:
-		if Generic64IsBind(raw) {
-			bind := DyldChainedPtr64Bind{Pointer: raw, Fixup: fixupLocation}
-			if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-				bind.Import = dcf.Imports[ord].Name
-			}
-			return bind, nil
-		}
-		return DyldChainedPtr64Rebase{Pointer: raw, Fixup: fixupLocation}, nil
-
-	case DYLD_CHAINED_PTR_64_OFFSET:
-		if Generic64IsBind(raw) {
-			bind := DyldChainedPtr64Bind{Pointer: raw, Fixup: fixupLocation}
-			if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-				bind.Import = dcf.Imports[ord].Name
-			}
-			return bind, nil
-		}
-		return DyldChainedPtr64RebaseOffset{Pointer: raw, Fixup: fixupLocation}, nil
-
+	case DYLD_CHAINED_PTR_64, DYLD_CHAINED_PTR_64_OFFSET:
+		return dcf.decodeFixup64(format, raw, fixupLocation), nil
 	case DYLD_CHAINED_PTR_64_KERNEL_CACHE, DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE:
 		return DyldChainedPtr64KernelCacheRebase{Pointer: raw, Fixup: fixupLocation}, nil
-
-	case DYLD_CHAINED_PTR_ARM64E_KERNEL:
-		if !DcpArm64eIsBind(raw) && !DcpArm64eIsAuth(raw) {
-			return DyldChainedPtrArm64eRebase{Pointer: raw, Fixup: fixupLocation}, nil
-		} else if DcpArm64eIsBind(raw) && !DcpArm64eIsAuth(raw) {
-			bind := DyldChainedPtrArm64eBind{Pointer: raw, Fixup: fixupLocation}
-			if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-				bind.Import = dcf.Imports[ord].Name
-			}
-			return bind, nil
-		} else if !DcpArm64eIsBind(raw) && DcpArm64eIsAuth(raw) {
-			return DyldChainedPtrArm64eAuthRebase{Pointer: raw, Fixup: fixupLocation}, nil
-		} else {
-			bind := DyldChainedPtrArm64eAuthBind{Pointer: raw, Fixup: fixupLocation}
-			if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-				bind.Import = dcf.Imports[ord].Name
-			}
-			return bind, nil
-		}
-
-	case DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
-		if !DcpArm64eIsBind(raw) && !DcpArm64eIsAuth(raw) {
-			return DyldChainedPtrArm64eRebase{Pointer: raw, Fixup: fixupLocation}, nil
-		} else if DcpArm64eIsBind(raw) && !DcpArm64eIsAuth(raw) {
-			bind := DyldChainedPtrArm64eBind{Pointer: raw, Fixup: fixupLocation}
-			if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-				bind.Import = dcf.Imports[ord].Name
-			}
-			return bind, nil
-		} else if !DcpArm64eIsBind(raw) && DcpArm64eIsAuth(raw) {
-			return DyldChainedPtrArm64eAuthRebase{Pointer: raw, Fixup: fixupLocation}, nil
-		} else {
-			bind := DyldChainedPtrArm64eAuthBind{Pointer: raw, Fixup: fixupLocation}
-			if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-				bind.Import = dcf.Imports[ord].Name
-			}
-			return bind, nil
-		}
-
-	case DYLD_CHAINED_PTR_ARM64E, DYLD_CHAINED_PTR_ARM64E_USERLAND:
-		if !DcpArm64eIsBind(raw) && !DcpArm64eIsAuth(raw) {
-			return DyldChainedPtrArm64eRebase{Pointer: raw, Fixup: fixupLocation}, nil
-		} else if DcpArm64eIsBind(raw) && !DcpArm64eIsAuth(raw) {
-			bind := DyldChainedPtrArm64eBind{Pointer: raw, Fixup: fixupLocation}
-			if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-				bind.Import = dcf.Imports[ord].Name
-			}
-			return bind, nil
-		} else if !DcpArm64eIsBind(raw) && DcpArm64eIsAuth(raw) {
-			return DyldChainedPtrArm64eAuthRebase{Pointer: raw, Fixup: fixupLocation}, nil
-		} else {
-			bind := DyldChainedPtrArm64eAuthBind{Pointer: raw, Fixup: fixupLocation}
-			if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-				bind.Import = dcf.Imports[ord].Name
-			}
-			return bind, nil
-		}
-
-	case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
-		if !DcpArm64eIsBind(raw) && !DcpArm64eIsAuth(raw) {
-			return DyldChainedPtrArm64eRebase{Pointer: raw, Fixup: fixupLocation}, nil
-		} else if DcpArm64eIsBind(raw) && DcpArm64eIsAuth(raw) {
-			bind := DyldChainedPtrArm64eAuthBind24{Pointer: raw, Fixup: fixupLocation}
-			if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-				bind.Import = dcf.Imports[ord].Name
-			}
-			return bind, nil
-		} else if !DcpArm64eIsBind(raw) && DcpArm64eIsAuth(raw) {
-			return DyldChainedPtrArm64eAuthRebase{Pointer: raw, Fixup: fixupLocation}, nil
-		} else if DcpArm64eIsBind(raw) && !DcpArm64eIsAuth(raw) {
-			bind := DyldChainedPtrArm64eBind24{Pointer: raw, Fixup: fixupLocation}
-			if ord := bind.Ordinal(); ord < uint64(len(dcf.Imports)) {
-				bind.Import = dcf.Imports[ord].Name
-			}
-			return bind, nil
-		}
-
+	case DYLD_CHAINED_PTR_ARM64E, DYLD_CHAINED_PTR_ARM64E_USERLAND,
+		DYLD_CHAINED_PTR_ARM64E_USERLAND24, DYLD_CHAINED_PTR_ARM64E_KERNEL,
+		DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
+		return dcf.decodeFixupArm64e(format, raw, fixupLocation), nil
 	default:
 		return nil, fmt.Errorf("unsupported pointer format %d for fixup decoding", format)
 	}
+}
 
-	return nil, fmt.Errorf("failed to decode fixup for format %d", format)
+func (dcf *DyldChainedFixups) decodeFixup64(format DCPtrKind, raw, fixupLocation uint64) Fixup {
+	// NOTE: fixup-chains.h seems to indicate that DYLD_CHAINED_PTR_64_OFFSET is a
+	// rebase, but it can also be a bind
+	if Generic64IsBind(raw) {
+		bind := DyldChainedPtr64Bind{Pointer: raw, Fixup: fixupLocation}
+		bind.Import = dcf.importName(bind.Ordinal())
+		return bind
+	}
+	if format == DYLD_CHAINED_PTR_64_OFFSET { // target is vm offset
+		return DyldChainedPtr64RebaseOffset{Pointer: raw, Fixup: fixupLocation}
+	}
+	return DyldChainedPtr64Rebase{Pointer: raw, Fixup: fixupLocation} // target is vmaddr
+}
+
+func (dcf *DyldChainedFixups) decodeFixupArm64e(format DCPtrKind, raw, fixupLocation uint64) Fixup {
+	auth := DcpArm64eIsAuth(raw)
+	if !DcpArm64eIsBind(raw) {
+		if auth {
+			return DyldChainedPtrArm64eAuthRebase{Pointer: raw, Fixup: fixupLocation}
+		}
+		return DyldChainedPtrArm64eRebase{Pointer: raw, Fixup: fixupLocation}
+	}
+	bind24 := format == DYLD_CHAINED_PTR_ARM64E_USERLAND24
+	switch {
+	case bind24 && auth:
+		bind := DyldChainedPtrArm64eAuthBind24{Pointer: raw, Fixup: fixupLocation}
+		bind.Import = dcf.importName(bind.Ordinal())
+		return bind
+	case bind24:
+		bind := DyldChainedPtrArm64eBind24{Pointer: raw, Fixup: fixupLocation}
+		bind.Import = dcf.importName(bind.Ordinal())
+		return bind
+	case auth:
+		bind := DyldChainedPtrArm64eAuthBind{Pointer: raw, Fixup: fixupLocation}
+		bind.Import = dcf.importName(bind.Ordinal())
+		return bind
+	default:
+		bind := DyldChainedPtrArm64eBind{Pointer: raw, Fixup: fixupLocation}
+		bind.Import = dcf.importName(bind.Ordinal())
+		return bind
+	}
+}
+
+func (dcf *DyldChainedFixups) importName(ordinal uint64) string {
+	if ordinal >= uint64(len(dcf.Imports)) {
+		return ""
+	}
+	return dcf.Imports[ordinal].Name
 }
