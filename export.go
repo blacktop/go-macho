@@ -1,6 +1,7 @@
 package macho
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"crypto/hmac"
@@ -17,6 +18,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/blacktop/go-macho/internal/saferio"
 	"github.com/blacktop/go-macho/pkg/codesign"
 	ctypes "github.com/blacktop/go-macho/pkg/codesign/types"
 	"github.com/blacktop/go-macho/pkg/fixupchains"
@@ -272,7 +274,8 @@ func (f *File) Export(path string, dcf *fixupchains.DyldChainedFixups, baseAddre
 	// Only the last segment can grow (LINKEDIT)
 
 	// Second Phase: Writing the content
-	newFileData, exportFile, err := f.createExportFile(segMap, fileHeader, loadData)
+	linkeditInPlace := !pack && f.Flags.DylibInCache()
+	newFileData, exportFile, err := f.createExportFile(segMap, fileHeader, loadData, linkeditInPlace)
 	if err != nil {
 		return err
 	}
@@ -354,19 +357,33 @@ func (f *File) createExportFileLayout(
 }
 
 func (f *File) createExportFile(
-	segMap exportSegMap, fileHeader *types.FileHeader, loadData []byte,
+	segMap exportSegMap, fileHeader *types.FileHeader, loadData []byte, linkeditInPlace bool,
 ) ([]byte, *File, error) {
 	firstSection, err := f.textSegmentFirstSectionRelOff(f.Flags.DylibInCache())
 	if err != nil {
 		return nil, nil, err
 	}
+	var linkedit *io.SectionReader
+	if last := len(segMap) - 1; linkeditInPlace && last >= 0 && segMap[last].Name == "__LINKEDIT" {
+		smi := segMap[last]
+		size := int64(min(smi.OrigFilesz, smi.New.Size(false)))
+		sr := io.NewSectionReader(&addrReaderAt{f.cr, smi.Old.VirtStart}, 0, size)
+		// Old caches declare __LINKEDIT past the end of the file.
+		if n, _ := sr.ReadAt(make([]byte, 1), size-1); n == 1 {
+			linkedit = sr
+		}
+	}
 	var buf bytes.Buffer
 	// Pre-size the output from the last segment with data. An empty segment's
 	// file offset is not checked against the file, so it cannot size it.
-	for i := len(segMap) - 1; i >= 0; i-- {
-		if segMap[i].OrigFilesz > 0 {
-			buf.Grow(int(segMap[i].New.End))
-			break
+	if linkedit != nil {
+		buf.Grow(int(segMap[len(segMap)-1].New.Start))
+	} else {
+		for i := len(segMap) - 1; i >= 0; i-- {
+			if segMap[i].OrigFilesz > 0 {
+				buf.Grow(int(segMap[i].New.End))
+				break
+			}
 		}
 	}
 
@@ -391,6 +408,10 @@ func (f *File) createExportFile(
 			if _, err := buf.Write(make([]byte, smi.New.Start-uint64(buf.Len()))); err != nil {
 				return nil, nil, fmt.Errorf("failed to write pre-segment padding for %s: %v", seg.Name, err)
 			}
+		}
+
+		if linkedit != nil && seg.Name == "__LINKEDIT" {
+			break
 		}
 
 		sizeToCopy := min(smi.OrigFilesz, smi.New.Size(false))
@@ -434,12 +455,55 @@ func (f *File) createExportFile(
 	}
 
 	data := buf.Bytes()
-	exportFile, err := NewFile(bytes.NewReader(data))
+	var exportFile *File
+	if linkedit == nil {
+		exportFile, err = NewFile(bytes.NewReader(data))
+	} else {
+		r := &exportReaderAt{data: data, linkedit: linkedit}
+		exportFile, err = NewFile(r, FileConfig{StringTableLookup: r.stringTable})
+		if err == nil {
+			err = r.err
+		}
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed to create export File: %w", err)
 	}
 
 	return data, exportFile, nil
+}
+
+// exportReaderAt reads data followed by the source __LINKEDIT.
+type exportReaderAt struct {
+	data     []byte
+	linkedit *io.SectionReader
+	err      error
+}
+
+func (r *exportReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	var n int
+	if off < int64(len(r.data)) {
+		n = copy(p, r.data[off:])
+		if n == len(p) {
+			return n, nil
+		}
+	}
+	m, err := r.linkedit.ReadAt(p[n:], off+int64(n)-int64(len(r.data)))
+	return n + m, err
+}
+
+func (r *exportReaderAt) stringTable(offset int64, size uint64) (func(uint64) string, error) {
+	if uint64(offset)+size > uint64(len(r.data))+uint64(r.linkedit.Size()) {
+		return nil, fmt.Errorf("string table [%#x, +%#x) is outside the exported image", offset, size)
+	}
+	br := bufio.NewReader(nil)
+	return func(off uint64) string {
+		br.Reset(io.NewSectionReader(r, offset+int64(off), int64(size-off)))
+		name, err := br.ReadString('\x00')
+		if err != nil && err != io.EOF && r.err == nil {
+			r.err = fmt.Errorf("failed to read symbol name at %#x: %w", uint64(offset)+off, err)
+		}
+		return strings.TrimSuffix(name, "\x00")
+	}, nil
 }
 
 func (f *File) patchExportFile(segMap exportSegMap, exportData []byte, exportFile *File, dcf *fixupchains.DyldChainedFixups, locals []Symbol, references []*types.SplitInfoEntry, pack bool) ([]byte, error) {
@@ -2470,12 +2534,15 @@ func (f *File) optimizeLinkedit(exportData []byte, segMap exportSegMap, locals [
 	// An image can carry several LC_LAZY_LOAD_DYLIB_INFO commands, each with
 	// its own payload.
 	for i, lazy := range f.LazyLoadDylibInfos() {
-		end := uint64(lazy.Offset) + uint64(lazy.Size)
-		if end > uint64(len(exportData)) {
-			return nil, fmt.Errorf("%s data at %#x (%#x bytes) is past the end of the image (%#x)",
-				lazy.Command(), lazy.Offset, lazy.Size, len(exportData))
+		// exportData can end before __LINKEDIT.
+		dat, err := saferio.ReadDataAt(f.cr, uint64(lazy.Size), int64(lazy.Offset))
+		switch {
+		case errors.Is(err, io.EOF):
+			return nil, fmt.Errorf("%s data at %#x (%#x bytes) is past the end of the image",
+				lazy.Command(), lazy.Offset, lazy.Size)
+		case err != nil:
+			return nil, fmt.Errorf("failed to read %s data: %w", lazy.Command(), err)
 		}
-		dat := exportData[lazy.Offset:end]
 		if pack {
 			if dat, err = remapLazyLoadImageOffsets(dat, segMap, f.ByteOrder); err != nil {
 				return nil, err
@@ -2559,8 +2626,8 @@ func (f *File) optimizeLinkedit(exportData []byte, segMap exportSegMap, locals [
 	if copied < len(leData) {
 		exportData = append(exportData, leData[copied:]...)
 	}
-	// createExportFile copied the original cache-backed __LINKEDIT before it
-	// was rebuilt.  Do not retain that obsolete tail after the new segment.
+	// createExportFile may copy the original cache-backed __LINKEDIT before it
+	// is rebuilt.  Do not retain that obsolete tail after the new segment.
 	endOfLinkedit := uint64(linkedit.Offset) + linkedit.Filesz
 	if uint64(len(exportData)) > endOfLinkedit {
 		exportData = exportData[:endOfLinkedit]
