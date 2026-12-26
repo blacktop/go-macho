@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/go-macho/types/objc"
 )
 
@@ -106,28 +107,15 @@ func (f *Reader) GetObjCProtoReferences() (map[uint64]*objc.Protocol, error) {
 	}
 
 	protRefs := make(map[uint64]*objc.Protocol)
+	owned := make(ownedProtocols)
 
 	for _, s := range f.SegmentNames() {
 		if strings.HasPrefix(s, "__DATA") {
 			// External references to protocols and list of ObjC protocols
 			for _, secName := range []string{"__objc_protorefs", "__objc_protolist"} {
 				if sec := f.Section(s, secName); sec != nil {
-					protoPtrs, err := f.readSectionPointers(sec)
-					if err != nil {
+					if err := f.readProtoReferences(sec, protRefs, owned); err != nil {
 						return nil, err
-					}
-					for idx, ptr := range protoPtrs {
-						addr := f.ConvertPointer(ptr)
-						proto, err := f.getObjcProtocol(addr)
-						if err != nil {
-							return nil, fmt.Errorf(
-								"failed to read protocol_t at ptr: %#x (converted %#x); %w",
-								ptr, addr, err)
-						}
-						if proto == nil {
-							return nil, fmt.Errorf("protocol reference at %#x is unavailable", addr)
-						}
-						protRefs[sec.Addr+uint64(idx*sizeOfInt64)] = proto
 					}
 				}
 			}
@@ -135,6 +123,28 @@ func (f *Reader) GetObjCProtoReferences() (map[uint64]*objc.Protocol, error) {
 	}
 
 	return protRefs, nil
+}
+
+func (f *Reader) readProtoReferences(
+	sec *types.Section, protRefs map[uint64]*objc.Protocol, owned ownedProtocols,
+) error {
+	protoPtrs, err := f.readSectionPointers(sec)
+	if err != nil {
+		return err
+	}
+	for idx, ptr := range protoPtrs {
+		addr := f.ConvertPointer(ptr)
+		proto, err := f.getOwnedObjcProtocol(addr, owned)
+		if err != nil {
+			return fmt.Errorf("failed to read protocol_t at ptr: %#x (converted %#x); %w",
+				ptr, addr, err)
+		}
+		if proto == nil {
+			return fmt.Errorf("protocol reference at %#x is unavailable", addr)
+		}
+		protRefs[sec.Addr+uint64(idx*sizeOfInt64)] = proto
+	}
+	return nil
 }
 
 // GetObjCSelectorReferences returns a map of selector names to their section data virtual

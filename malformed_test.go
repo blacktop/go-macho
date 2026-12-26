@@ -131,6 +131,71 @@ func TestGetBindInfoDoesNotCachePartialBinds(t *testing.T) {
 	}
 }
 
+// countingReader counts the reads that go through ReadAt.
+type countingReader struct {
+	types.MachoReader
+	reads int
+}
+
+func (r *countingReader) ReadAt(p []byte, off int64) (int, error) {
+	r.reads++
+	return r.MachoReader.ReadAt(p, off)
+}
+
+func TestMalformedBindInfoIsReadOnce(t *testing.T) {
+	for name, info := range map[string]types.DyldInfoCmd{
+		"malformed":   {BindSize: 4},
+		"unavailable": {BindOff: 0x100, BindSize: 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newOpcodeTestFile(t, uint64(types.BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB|9))
+			reader := &countingReader{MachoReader: f.cr}
+			f.cr = reader
+			info.LoadCmd = types.LC_DYLD_INFO_ONLY
+			f.Loads = append(f.Loads, &DyldInfoOnly{DyldInfo{DyldInfoCmd: info}})
+
+			first := requireNoBinds(t, f)
+			for i := 0; i < 3; i++ {
+				if got, ok := f.decodeDyldInfoPointer(0x1234); ok {
+					t.Errorf("pointer was decoded to %#x", got)
+				}
+			}
+			if err := requireNoBinds(t, f); err != first || reader.reads != 1 {
+				t.Errorf("err = %v after %d reads, want %v after 1", err, reader.reads, first)
+			}
+
+			f.ResetFixupsCache()
+			requireNoBinds(t, f)
+			if reader.reads != 2 {
+				t.Errorf("%d reads after a reset, want 2", reader.reads)
+			}
+		})
+	}
+}
+
+// requireNoBinds returns the error with which f refuses its bind info.
+func requireNoBinds(t *testing.T, f *File) error {
+	t.Helper()
+	binds, err := f.GetBindInfo()
+	if err == nil || binds != nil {
+		t.Fatalf("binds = %v, err = %v, want only an error", binds, err)
+	}
+	return err
+}
+
+// The missing load command is not remembered, since Loads can change.
+func TestMissingBindInfoIsNotCached(t *testing.T) {
+	f := newOpcodeTestFile(t, uint64(types.BIND_OPCODE_DONE))
+	if _, err := f.GetBindInfo(); !errors.Is(err, ErrMachODyldInfoNotFound) {
+		t.Fatalf("err = %v", err)
+	}
+	f.Loads = append(f.Loads, &DyldInfo{DyldInfoCmd: types.DyldInfoCmd{
+		LoadCmd: types.LC_DYLD_INFO, BindSize: 1}})
+	if _, err := f.GetBindInfo(); err != nil {
+		t.Fatalf("err = %v after adding LC_DYLD_INFO", err)
+	}
+}
+
 func TestParseBindsThreadedChain(t *testing.T) {
 	const bind, stride = uint64(1) << 62, uint64(1) << 51
 	// A bind of ordinal 1, a rebase, and a bind of ordinal 0.
@@ -393,6 +458,7 @@ func TestSwiftDynamicReplacementsForOpaqueTypes(t *testing.T) {
 	_, err = swiftSectionFixture(t, "__swift5_replac2", content).
 		GetSwiftDynamicReplacementInfoForOpaqueTypes()
 	requireErrorContains(t, err, "declares 3 replacements")
+
 }
 
 func TestSwiftColocateMetadataUnsupported(t *testing.T) {

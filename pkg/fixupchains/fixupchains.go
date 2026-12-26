@@ -1,7 +1,6 @@
 package fixupchains
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -498,57 +497,77 @@ func (dcf *DyldChainedFixups) readRawPointer(format DCPtrKind, offset uint64) (u
 }
 
 func (dcf *DyldChainedFixups) parseImports() error {
-
-	var imports []Import
 	dcf.Imports = dcf.Imports[:0]
 
-	if _, err := dcf.r.Seek(int64(dcf.ImportsOffset), io.SeekStart); err != nil {
-		return fmt.Errorf("failed to seek to imports offset %d: %v", dcf.ImportsOffset, err)
+	imports, err := dcf.readImportTable()
+	if err != nil {
+		return err
+	}
+	pool, err := dcf.readSymbolPool()
+	if err != nil {
+		return err
 	}
 
-	switch dcf.ImportsFormat {
-	case DC_IMPORT:
-		ii := make([]DyldChainedImport, dcf.ImportsCount)
-		if err := binary.Read(dcf.r, dcf.bo, &ii); err != nil {
-			return err
-		}
-		for _, i := range ii {
-			imports = append(imports, i)
-		}
-	case DC_IMPORT_ADDEND:
-		ii := make([]DyldChainedImportAddend, dcf.ImportsCount)
-		if err := binary.Read(dcf.r, dcf.bo, &ii); err != nil {
-			return err
-		}
-		for _, i := range ii {
-			imports = append(imports, i)
-		}
-	case DC_IMPORT_ADDEND64:
-		ii := make([]DyldChainedImportAddend64, dcf.ImportsCount)
-		if err := binary.Read(dcf.r, dcf.bo, &ii); err != nil {
-			return err
-		}
-		for _, i := range ii {
-			imports = append(imports, i)
-		}
-	}
-
-	symbolsPool := io.NewSectionReader(dcf.r, int64(dcf.SymbolsOffset), dcf.r.Size()-int64(dcf.SymbolsOffset))
+	dcf.Imports = slices.Grow(dcf.Imports, len(imports))
 	for _, i := range imports {
-		if _, err := symbolsPool.Seek(int64(i.NameOffset()), io.SeekStart); err != nil {
-			return fmt.Errorf("failed to seek to symbol name offset %d: %v", i.NameOffset(), err)
+		offset := i.NameOffset()
+		end := -1
+		if offset < uint64(len(pool)) {
+			end = strings.IndexByte(pool[offset:], 0)
 		}
-		s, err := bufio.NewReader(symbolsPool).ReadString('\x00')
-		if err != nil {
-			return fmt.Errorf("failed to read string at: %d: %v", uint64(dcf.SymbolsOffset)+i.NameOffset(), err)
+		if end < 0 {
+			return fmt.Errorf("failed to read string at: %d: %v",
+				uint64(dcf.SymbolsOffset)+offset, io.EOF)
 		}
 		dcf.Imports = append(dcf.Imports, DcfImport{
-			Name:   strings.Trim(s, "\x00"),
+			Name:   pool[offset : offset+uint64(end)],
 			Import: i,
 		})
 	}
 
 	return nil
+}
+
+func (dcf *DyldChainedFixups) readImportTable() ([]Import, error) {
+	if _, err := dcf.r.Seek(int64(dcf.ImportsOffset), io.SeekStart); err != nil {
+		return nil, fmt.Errorf("failed to seek to imports offset %d: %v", dcf.ImportsOffset, err)
+	}
+	switch dcf.ImportsFormat {
+	case DC_IMPORT:
+		return readImports[DyldChainedImport](dcf)
+	case DC_IMPORT_ADDEND:
+		return readImports[DyldChainedImportAddend](dcf)
+	case DC_IMPORT_ADDEND64:
+		return readImports[DyldChainedImportAddend64](dcf)
+	default:
+		return nil, nil
+	}
+}
+
+func readImports[T Import](dcf *DyldChainedFixups) ([]Import, error) {
+	table := make([]T, dcf.ImportsCount)
+	if err := binary.Read(dcf.r, dcf.bo, &table); err != nil {
+		return nil, err
+	}
+	imports := make([]Import, len(table))
+	for i, entry := range table {
+		imports[i] = entry
+	}
+	return imports, nil
+}
+
+// readSymbolPool returns the payload from the symbols offset on. Import names
+// are substrings of it.
+func (dcf *DyldChainedFixups) readSymbolPool() (string, error) {
+	if _, err := dcf.r.Seek(int64(dcf.SymbolsOffset), io.SeekStart); err != nil {
+		return "", fmt.Errorf("failed to seek to symbols offset %d: %v", dcf.SymbolsOffset, err)
+	}
+	var pool strings.Builder
+	pool.Grow(dcf.r.Len())
+	if _, err := dcf.r.WriteTo(&pool); err != nil {
+		return "", fmt.Errorf("failed to read symbols: %v", err)
+	}
+	return pool.String(), nil
 }
 
 // IsRebase decodes raw pointer bits using PointerFormat and reports whether they encode a rebase.

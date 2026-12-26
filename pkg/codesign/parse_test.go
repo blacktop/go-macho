@@ -38,9 +38,20 @@ func testBlob(magic types.Magic, payload string) []byte {
 // testCodeDirectory has the identifier "a", one special slot and two code slots.
 func testCodeDirectory(t *testing.T, change func(*types.CdEarliest)) []byte {
 	t.Helper()
+	hashes := testHashes(3)
+	return codeDirectoryWithHashes(t, hashes[:1], hashes[1:], change)
+}
+
+// codeDirectoryWithHashes has the identifier "a" and the given hash slots: the
+// special ones from the highest slot number down, and then the code ones.
+func codeDirectoryWithHashes(
+	tb testing.TB, special, code [][]byte, change func(*types.CdEarliest),
+) []byte {
+	tb.Helper()
 	hdr := types.CdEarliest{
-		Version: types.EARLIEST_VERSION, IdentOffset: 44, HashOffset: 46 + 32,
-		NSpecialSlots: 1, NCodeSlots: 2, CodeLimit: 0x2000,
+		Version: types.EARLIEST_VERSION, IdentOffset: 44,
+		HashOffset:    46 + uint32(len(special))*types.HASH_SIZE_SHA256,
+		NSpecialSlots: uint32(len(special)), NCodeSlots: uint32(len(code)), CodeLimit: 0x2000,
 		HashSize: types.HASH_SIZE_SHA256, HashType: types.HASHTYPE_SHA256, PageSize: 12,
 	}
 	if change != nil {
@@ -48,13 +59,21 @@ func testCodeDirectory(t *testing.T, change func(*types.CdEarliest)) []byte {
 	}
 	var payload bytes.Buffer
 	if err := binary.Write(&payload, binary.BigEndian, hdr); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	payload.WriteString("a\x00")
-	for fill := byte(1); fill <= 3; fill++ {
-		payload.Write(bytes.Repeat([]byte{fill}, 32))
-	}
+	payload.Write(bytes.Join(special, nil))
+	payload.Write(bytes.Join(code, nil))
 	return testBlob(types.MAGIC_CODEDIRECTORY, payload.String())
+}
+
+// testHashes returns count hashes filled with 1, 2 and so on.
+func testHashes(count int) [][]byte {
+	hashes := make([][]byte, count)
+	for i := range hashes {
+		hashes[i] = bytes.Repeat([]byte{byte(i + 1)}, types.HASH_SIZE_SHA256)
+	}
+	return hashes
 }
 
 func parseTestCodeDirectory(t *testing.T) types.CodeDirectory {

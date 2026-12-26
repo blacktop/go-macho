@@ -2915,7 +2915,11 @@ func (f *File) groupFixupsByPage(fixups []fixupchains.Fixup) (map[[2]int][]fixup
 			return nil, fmt.Errorf("fixup at %#x does not belong to a segment", fixup.Offset())
 		}
 
-		page := uint32((fixup.Offset() - segments[seg].Addr) / chainedFixupsPageSize)
+		// Checked here because one fixup sets the size of its segment's page list.
+		page := (fixup.Offset() - segments[seg].Addr) / chainedFixupsPageSize
+		if err := checkChainedPageCount(page + 1); err != nil {
+			return nil, fmt.Errorf("segment %s: %w", segments[seg].Name, err)
+		}
 
 		key := [2]int{seg, int(page)}
 		pages[key] = append(pages[key], fixup)
@@ -2923,173 +2927,139 @@ func (f *File) groupFixupsByPage(fixups []fixupchains.Fixup) (map[[2]int][]fixup
 	return pages, nil
 }
 
+// checkChainedPageCount checks that count fits in the page_count field of
+// dyld_chained_starts_in_segment.
+func checkChainedPageCount(count uint64) error {
+	if count > math.MaxUint16 {
+		return fmt.Errorf("%d pages with chained fixups do not fit in the 16-bit page count", count)
+	}
+	return nil
+}
+
 func (f *File) createStartsInSegmentStructure(pages map[[2]int][]fixupchains.Fixup) ([]byte, error) {
 	segments := f.Segments()
 	segCount := len(segments)
+	pageCounts := make([]int, segCount) // up to the last page that has fixups
+	for key := range pages {
+		pageCounts[key[0]] = max(pageCounts[key[0]], key[1]+1)
+	}
+
 	// dyld_chained_starts_in_image:
 	//   uint32 seg_count
 	//   uint32 seg_info_offset[seg_count]
 	const startsImageHeaderSize = 4
-	startsSize := startsImageHeaderSize + 4*segCount
+	starts := make([]byte, startsImageHeaderSize+4*segCount)
+	binary.LittleEndian.PutUint32(starts, uint32(segCount))
 
-	starts := make([]byte, startsSize)
-	binary.LittleEndian.PutUint32(starts[0:4], uint32(segCount))
-
-	segmentInfoOffsets := make([]uint32, segCount)
 	for segIndex, seg := range segments {
-		maxPage := -1
-		for key := range pages {
-			if key[0] != segIndex {
-				continue
-			}
-			if key[1] > maxPage {
-				maxPage = key[1]
-			}
-		}
-
-		if maxPage < 0 {
+		pageCount := pageCounts[segIndex]
+		if pageCount == 0 {
 			// No fixups in this segment.
 			continue
 		}
-
-		var overflowStarts []uint16
-		pageStarts := make([]uint16, maxPage+1)
-		for page := 0; page <= maxPage; page++ {
-			fs := pages[[2]int{segIndex, page}]
-
-			if len(fs) == 0 {
-				pageStarts[page] = uint16(fixupchains.DYLD_CHAINED_PTR_START_NONE)
-				continue
-			}
-
-			// A chain can cover adjacent fixups whose delta fits in the
-			// ARM64e pointer's 11-bit next field.  Only the first fixup in
-			// each such chain belongs in page_start/chain_starts.
-			chainStarts, err := chainedFixupStarts(fs)
-			if err != nil {
-				return nil, err
-			}
-
-			// Convert every chain start into an offset within this page.
-			offsets := make([]uint16, 0, len(chainStarts))
-
-			for _, fixup := range chainStarts {
-				absoluteOffset := fixup.Offset() - seg.Addr
-
-				// page is already part of the key, but use the
-				// actual page-relative offset here rather than
-				// simply taking absoluteOffset % pageSize.
-				pageOffset := absoluteOffset - uint64(page)*chainedFixupsPageSize
-
-				if pageOffset >= chainedFixupsPageSize {
-					return nil, fmt.Errorf(
-						"fixup offset %#x is not in segment page %d (page size %#x)",
-						absoluteOffset,
-						page,
-						chainedFixupsPageSize,
-					)
-				}
-
-				// 0xffff is reserved for START_NONE and
-				// 0x8000 is reserved for START_MULTI.
-				if pageOffset >= 0x8000 {
-					return nil, fmt.Errorf(
-						"fixup offset %#x cannot be represented in page_start",
-						pageOffset,
-					)
-				}
-
-				offsets = append(offsets, uint16(pageOffset))
-			}
-
-			// They should normally already be ordered, but make
-			// the encoding deterministic and satisfy dyld's
-			// requirement that multiple starts are ascending.
-			slices.Sort(offsets)
-
-			if len(offsets) == 1 {
-				pageStarts[page] = offsets[0]
-				continue
-			}
-
-			// Multiple starts on this page.
-			//
-			// The value in page_start[] is an index into the
-			// overflow array with bit 15 set.
-			index := len(overflowStarts)
-
-			if index >= 0x8000 {
-				return nil, fmt.Errorf("too many chained-fixups overflow starts")
-			}
-
-			pageStarts[page] =
-				uint16(fixupchains.DYLD_CHAINED_PTR_START_MULTI) |
-					uint16(index)
-
-			for i, offset := range offsets {
-				if i == len(offsets)-1 {
-					offset |= uint16(
-						fixupchains.DYLD_CHAINED_PTR_START_LAST,
-					)
-				}
-
-				overflowStarts = append(overflowStarts, offset)
-			}
+		segPages := make([][]fixupchains.Fixup, pageCount)
+		for page := range segPages {
+			segPages[page] = pages[[2]int{segIndex, page}]
 		}
-
-		// dyld_chained_starts_in_segment:
-		//
-		// uint32 size
-		// uint16 page_size
-		// uint16 pointer_format
-		// uint64 segment_offset
-		// uint32 max_valid_pointer
-		// uint16 page_count
-		// uint16 page_start[page_count]
-		//
-		const startsInSegmentHeaderSize = 22
-		segmentInfoSize := startsInSegmentHeaderSize + 2*len(pageStarts) + 2*len(overflowStarts)
+		pageStarts, err := segmentPageStarts(seg.Addr, segPages)
+		if err != nil {
+			return nil, fmt.Errorf("segment %s: %w", seg.Name, err)
+		}
 
 		// 8-byte alignment between segment records.
 		for len(starts)%8 != 0 {
 			starts = append(starts, 0)
 		}
-
-		segmentInfoOffset := uint32(len(starts))
-		segmentInfoOffsets[segIndex] = segmentInfoOffset
-
-		record := make([]byte, segmentInfoSize)
-
-		binary.LittleEndian.PutUint32(record[0:4], uint32(segmentInfoSize))
-		binary.LittleEndian.PutUint16(record[4:6], uint16(chainedFixupsPageSize))
-		const ptrFormat = uint16(fixupchains.DYLD_CHAINED_PTR_ARM64E_KERNEL)
-		binary.LittleEndian.PutUint16(record[6:8], ptrFormat)
-		binary.LittleEndian.PutUint64(record[8:16], seg.Addr-f.GetBaseAddress())
-		binary.LittleEndian.PutUint32(record[16:20], 0)
-		binary.LittleEndian.PutUint16(record[20:22], uint16(len(pageStarts)))
-
-		for page, start := range pageStarts {
-			offset := startsInSegmentHeaderSize + 2*page
-			binary.LittleEndian.PutUint16(record[offset:offset+2], start)
-		}
-
-		// chain_starts[] / overflow starts
-		overflowOffset := startsInSegmentHeaderSize + 2*len(pageStarts)
-		for i, start := range overflowStarts {
-			binary.LittleEndian.PutUint16(record[overflowOffset+2*i:overflowOffset+2*i+2], start)
-		}
-
-		starts = append(starts, record...)
-	}
-
-	// Fill seg_info_offset[].
-	for i, off := range segmentInfoOffsets {
 		binary.LittleEndian.PutUint32(
-			starts[4+4*i:8+4*i],
-			off,
-		)
+			starts[startsImageHeaderSize+4*segIndex:], uint32(len(starts)))
+		starts, err = appendStartsInSegment(
+			starts, seg.Addr-f.GetBaseAddress(), pageCount, pageStarts)
+		if err != nil {
+			return nil, fmt.Errorf("segment %s: %w", seg.Name, err)
+		}
 	}
 	return starts, nil
+}
+
+// appendStartsInSegment appends a dyld_chained_starts_in_segment. pageStarts
+// holds the entries of the pageCount pages and then the overflow entries.
+func appendStartsInSegment(
+	buf []byte, segmentOffset uint64, pageCount int, pageStarts []uint16,
+) ([]byte, error) {
+	header := fixupchains.DyldChainedStartsInSegment{
+		PageSize:      uint16(chainedFixupsPageSize),
+		PointerFormat: fixupchains.DYLD_CHAINED_PTR_ARM64E_KERNEL,
+		SegmentOffset: segmentOffset,
+		PageCount:     uint16(pageCount),
+	}
+	header.Size = uint32(binary.Size(header) + binary.Size(pageStarts))
+	out := bytes.NewBuffer(buf)
+	for _, part := range []any{header, pageStarts} {
+		if err := binary.Write(out, binary.LittleEndian, part); err != nil {
+			return nil, fmt.Errorf("failed to write starts in segment: %w", err)
+		}
+	}
+	return out.Bytes(), nil
+}
+
+// segmentPageStarts returns the page_start[] array of a segment at segAddr with
+// the given fixups on each page: one entry per page and then the overflow
+// entries, which hold the chain starts of pages that have more than one.
+func segmentPageStarts(segAddr uint64, pages [][]fixupchains.Fixup) ([]uint16, error) {
+	if err := checkChainedPageCount(uint64(len(pages))); err != nil {
+		return nil, err
+	}
+	// START_MULTI leaves 15 bits for the index, and START_NONE takes the last one.
+	const maxOverflowIndex = int(fixupchains.DYLD_CHAINED_PTR_START_NONE&^
+		fixupchains.DYLD_CHAINED_PTR_START_MULTI) - 1
+	pageStarts := make([]uint16, len(pages))
+	for page, fixups := range pages {
+		offsets, err := chainStartOffsets(segAddr+uint64(page)*chainedFixupsPageSize, fixups)
+		if err != nil {
+			return nil, fmt.Errorf("page %d: %w", page, err)
+		}
+		switch len(offsets) {
+		case 0:
+			pageStarts[page] = uint16(fixupchains.DYLD_CHAINED_PTR_START_NONE)
+		case 1:
+			pageStarts[page] = offsets[0]
+		default:
+			// The entry is the index of the page's first chain start in
+			// page_start[] itself, so it counts the entries of the pages.
+			index := len(pageStarts)
+			if index > maxOverflowIndex {
+				return nil, fmt.Errorf(
+					"page %d: chained-fixups overflow index %#x exceeds the maximum %#x",
+					page, index, maxOverflowIndex)
+			}
+			pageStarts[page] = uint16(fixupchains.DYLD_CHAINED_PTR_START_MULTI) | uint16(index)
+			offsets[len(offsets)-1] |= uint16(fixupchains.DYLD_CHAINED_PTR_START_LAST)
+			pageStarts = append(pageStarts, offsets...)
+		}
+	}
+	return pageStarts, nil
+}
+
+// chainStartOffsets returns the ascending offsets in the page at pageAddr at
+// which the chains of its fixups start. A chain can cover adjacent fixups whose
+// delta fits in the ARM64e pointer's 11-bit next field.
+func chainStartOffsets(pageAddr uint64, fixups []fixupchains.Fixup) ([]uint16, error) {
+	chainStarts, err := chainedFixupStarts(fixups)
+	if err != nil {
+		return nil, err
+	}
+	offsets := make([]uint16, 0, len(chainStarts))
+	for _, fixup := range chainStarts {
+		offset := fixup.Offset() - pageAddr
+		if offset >= chainedFixupsPageSize {
+			return nil, fmt.Errorf("fixup at %#x is not in the page at %#x (page size %#x)",
+				fixup.Offset(), pageAddr, chainedFixupsPageSize)
+		}
+		offsets = append(offsets, uint16(offset))
+	}
+	// They should normally already be ordered, but dyld requires it.
+	slices.Sort(offsets)
+	return offsets, nil
 }
 
 func align4(v int) int {
@@ -3211,7 +3181,7 @@ func chainedFixupStarts(fixups []fixupchains.Fixup) ([]fixupchains.Fixup, error)
 // optimize LC_DYLD_EXPORTS_TRIE
 func (f *File) createExportsTree(offset uint32) ([]byte, Load, []trie.TrieExport, error) {
 	if dexpTrie := f.DyldExportsTrie(); dexpTrie != nil {
-		exports, err := f.DyldExports()
+		exports, err := f.loadExports()
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to get LC_DYLD_EXPORTS_TRIE exports: %v", err)
 		}

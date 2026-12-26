@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf16"
 
@@ -41,6 +42,7 @@ type File struct {
 	exp         []trie.TrieExport
 	exptrieData []byte
 	binds       types.Binds
+	bindsErr    error // why the bind info could not be read
 	rebases     []types.Rebase
 	rebasesDone bool
 
@@ -48,6 +50,15 @@ type File struct {
 	dyldInfoRebaseTargets map[uint64]uint64
 	dyldInfoRebaseValues  map[uint64]struct{}
 	dyldInfoBindsByAddr   map[uint64]types.Bind
+
+	// Set once a caller can have exp, and so change it. Lookups scan the slice
+	// from then on instead of using its index.
+	exportsExposed atomic.Bool
+
+	// Built on first use. They are atomic because lookups may run concurrently.
+	symbolsByAddr atomic.Pointer[addressIndex[Symbol]]
+	exportsByAddr atomic.Pointer[addressIndex[trie.TrieExport]]
+	functionIndex atomic.Pointer[functionIndex]
 
 	objc         *objcreader.Reader
 	swift        map[uint64]any
@@ -461,7 +472,7 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 					return nil, fmt.Errorf("failed to read LC_THREAD count: %v", err)
 				}
 				thread.Data = make([]byte, thread.Count*uint32(binary.Size(uint32(0))))
-				if err := binary.Read(b, bo, &thread.Data); err != nil {
+				if _, err := io.ReadFull(b, thread.Data); err != nil {
 					return nil, fmt.Errorf("failed to read LC_THREAD state struct data: %v", err)
 				}
 				l.Threads = append(l.Threads, thread)
@@ -494,7 +505,7 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 					return nil, fmt.Errorf("failed to read LC_UNIXTHREAD count: %v", err)
 				}
 				thread.Data = make([]byte, thread.Count*uint32(binary.Size(uint32(0))))
-				if err := binary.Read(b, bo, &thread.Data); err != nil {
+				if _, err := io.ReadFull(b, thread.Data); err != nil {
 					return nil, fmt.Errorf("failed to read LC_UNIXTHREAD state struct data: %v", err)
 				}
 				l.Threads = append(l.Threads, thread)
@@ -1787,6 +1798,7 @@ func (f *File) readPointerAtAddress(address uint64, size int) (uint64, error) {
 func (f *File) ResetFixupsCache() {
 	f.dcf = nil
 	f.binds = nil
+	f.bindsErr = nil
 	f.rebases = nil
 	f.rebasesDone = false
 	f.dyldInfoCacheBuilt = false
@@ -1885,23 +1897,19 @@ func (f *File) buildDyldInfoFixupsCache() error {
 		return nil
 	}
 
+	rebases, binds, err := f.dyldInfoFixups()
+	if err != nil {
+		return err
+	}
+
 	f.dyldInfoRebaseTargets = make(map[uint64]uint64)
 	f.dyldInfoRebaseValues = make(map[uint64]struct{})
 	f.dyldInfoBindsByAddr = make(map[uint64]types.Bind)
 
-	rebases, err := f.GetRebaseInfo()
-	if err != nil && !errors.Is(err, ErrMachODyldInfoNotFound) {
-		return err
-	}
 	for _, rebase := range rebases {
 		addr := rebase.Start + rebase.Offset
 		f.dyldInfoRebaseTargets[addr] = f.normalizeDyldInfoPointer(rebase.Value)
 		f.dyldInfoRebaseValues[rebase.Value] = struct{}{}
-	}
-
-	binds, err := f.GetBindInfo()
-	if err != nil && !errors.Is(err, ErrMachODyldInfoNotFound) {
-		return err
 	}
 	for _, bind := range binds {
 		addr := bind.Start + bind.SegOffset
@@ -1913,6 +1921,19 @@ func (f *File) buildDyldInfoFixupsCache() error {
 
 	f.dyldInfoCacheBuilt = true
 	return nil
+}
+
+// dyldInfoFixups returns no fixups if there is no LC_DYLD_INFO(_ONLY).
+func (f *File) dyldInfoFixups() ([]types.Rebase, types.Binds, error) {
+	rebases, err := f.GetRebaseInfo()
+	if err != nil && !errors.Is(err, ErrMachODyldInfoNotFound) {
+		return nil, nil, err
+	}
+	binds, err := f.GetBindInfo()
+	if err != nil && !errors.Is(err, ErrMachODyldInfoNotFound) {
+		return nil, nil, err
+	}
+	return rebases, binds, nil
 }
 
 func (f *File) normalizeDyldInfoPointer(value uint64) uint64 {
@@ -2756,7 +2777,7 @@ func (f *File) Enrich() error {
 	var errs []error
 
 	if f.DyldExportsTrie() != nil {
-		if _, err := f.DyldExports(); err != nil {
+		if _, err := f.loadExports(); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -2777,9 +2798,6 @@ func (f *File) Enrich() error {
 		errs = append(errs, err)
 	}
 
-	if len(errs) == 0 {
-		return nil
-	}
 	return errors.Join(errs...)
 }
 
@@ -2824,7 +2842,17 @@ func (f *File) resolveFunctionVariantSymbolsIfParsed(fv *FunctionVariants) {
 	}
 }
 
+// GenerateFunctionStarts returns the functions that start with a pacibsp
+// instruction, or the function array if that was already read.
 func (f *File) GenerateFunctionStarts() ([]types.Function, error) {
+	funcs, err := f.generateFunctions()
+	f.exposeFunctions()
+	return funcs, err
+}
+
+// generateFunctions is GenerateFunctionStarts for callers that keep the
+// functions private and unchanged.
+func (f *File) generateFunctions() ([]types.Function, error) {
 	if len(f.functions) > 0 {
 		return f.functions, nil
 	}
@@ -2833,8 +2861,6 @@ func (f *File) GenerateFunctionStarts() ([]types.Function, error) {
 		return nil, ErrMachOArchNotSupported
 	}
 
-	var funcs []types.Function
-
 	text := f.Section("__TEXT", "__text")
 	if text == nil {
 		text = f.Section("__TEXT_EXEC", "__text")
@@ -2842,6 +2868,19 @@ func (f *File) GenerateFunctionStarts() ([]types.Function, error) {
 			return nil, ErrMachOSectionNotFound
 		}
 	}
+	funcs, err := f.functionsAtPrologues(text)
+	if err != nil {
+		return nil, err
+	}
+
+	f.setFunctions(funcs)
+
+	return funcs, nil
+}
+
+// functionsAtPrologues returns the functions of text, each of which ends where
+// the next one starts.
+func (f *File) functionsAtPrologues(text *types.Section) ([]types.Function, error) {
 	data, err := text.Data()
 	if err != nil {
 		return nil, fmt.Errorf("failed to read __text section data: %v", err)
@@ -2852,80 +2891,86 @@ func (f *File) GenerateFunctionStarts() ([]types.Function, error) {
 		return nil, fmt.Errorf("failed to read __text section data: %v", err)
 	}
 
-	// find function starts by looking for the instruction 0xe320f000
+	var funcs []types.Function
 	for idx, instr := range instructions {
-		if instr == 0xd503237f {
+		if instr == 0xd503237f { // pacibsp
 			funcs = append(funcs, types.Function{
 				StartAddr: text.Addr + uint64(idx*4),
 			})
 		}
 	}
 	if len(funcs) == 0 {
-		return nil, fmt.Errorf("failed to find any function starts by searching for 'pacibsp' prologues")
+		return nil, fmt.Errorf(
+			"failed to find any function starts by searching for 'pacibsp' prologues")
 	}
 	// set end addresses
 	for i := 0; i < len(funcs)-1; i++ {
 		funcs[i].EndAddr = funcs[i+1].StartAddr
 	}
 	funcs[len(funcs)-1].EndAddr = Align(text.Addr+text.Size, uint64(text.Align))
-
-	f.functions = funcs
-
 	return funcs, nil
 }
 
 // GetFunctions returns the function array, or nil if none exists.
 func (f *File) GetFunctions(data ...byte) []types.Function {
+	funcs := f.loadFunctions(data...)
+	f.exposeFunctions()
+	return funcs
+}
 
+// loadFunctions is GetFunctions for callers that keep the functions private and
+// unchanged.
+func (f *File) loadFunctions(data ...byte) []types.Function {
 	if len(f.functions) > 0 {
 		return f.functions
 	}
 
-	var funcs []types.Function
-
 	fs := f.FunctionStarts()
 	if fs == nil {
-		if fs, err := f.GenerateFunctionStarts(); err == nil {
-			return fs
-		}
-		return nil
-	}
-
-	var fsr *bytes.Reader
-	if len(data) > 0 {
-		fsr = bytes.NewReader(data)
-	} else {
-		ldat := make([]byte, fs.Size)
-		if _, err := f.cr.ReadAt(ldat, int64(fs.Offset)); err != nil {
+		funcs, err := f.generateFunctions()
+		if err != nil {
 			return nil
 		}
-		fsr = bytes.NewReader(ldat)
+		return funcs
 	}
 
-	offset, err := trie.ReadUleb128(fsr)
+	if len(data) == 0 {
+		data = make([]byte, fs.Size)
+		if _, err := f.cr.ReadAt(data, int64(fs.Offset)); err != nil {
+			return nil
+		}
+	}
+
+	// Without functions there is nothing to cache, and each later lookup would
+	// repeat the write.
+	funcs := f.parseFunctionStarts(data)
+	if len(funcs) > 0 {
+		f.setFunctions(funcs)
+	}
+	return funcs
+}
+
+// parseFunctionStarts returns the functions of LC_FUNCTION_STARTS data, or nil
+// if it has no first address.
+func (f *File) parseFunctionStarts(data []byte) []types.Function {
+	r := bytes.NewReader(data)
+	offset, err := trie.ReadUleb128(r)
 	if err != nil {
 		return nil
 	}
 
+	var funcs []types.Function
 	startVMA := offset + f.GetBaseAddress()
-
 	for {
-		offset, err = trie.ReadUleb128(fsr)
-		if err == io.EOF {
+		// A zero delta or the end of the data ends the list.
+		offset, err = trie.ReadUleb128(r)
+		if err != nil || offset == 0 {
 			break
 		}
-		if offset == 0 {
-			break
-		}
-		if err != nil {
-			return nil
-		}
-
 		funcs = append(funcs, types.Function{
 			StartAddr: startVMA,
 			EndAddr:   startVMA + offset,
 		})
-
 		startVMA += offset
 	}
 
@@ -2936,16 +2981,12 @@ func (f *File) GetFunctions(data ...byte) []types.Function {
 			EndAddr:   s.Addr + s.Size,
 		})
 	}
-
-	// cache parsed functions
-	f.functions = funcs
-
 	return funcs
 }
 
 // GetFunctionForVMAddr returns the function containing a given virual address
 func (f *File) GetFunctionForVMAddr(addr uint64) (types.Function, error) {
-	for _, fn := range f.GetFunctions() {
+	for _, fn := range f.functionsNear(addr) {
 		if addr >= fn.StartAddr && addr < fn.EndAddr {
 			return fn, nil
 		}
@@ -2953,10 +2994,24 @@ func (f *File) GetFunctionForVMAddr(addr uint64) (types.Function, error) {
 	return types.Function{}, fmt.Errorf("address %#016x not in any function", addr)
 }
 
+// functionsNear returns the functions that can contain addr.
+func (f *File) functionsNear(addr uint64) []types.Function {
+	funcs := f.loadFunctions()
+	if f.functionsExposed == nil || f.functionsExposed.Load() {
+		return funcs
+	}
+	index := f.functionIndex.Load()
+	if index == nil || !sameSlice(index.items, funcs) {
+		index = newFunctionIndex(funcs)
+		f.functionIndex.Store(index)
+	}
+	return index.candidates(addr)
+}
+
 // GetFunctionsForRange returns the functions contained in a given virual address range
 func (f *File) GetFunctionsForRange(start, end uint64) ([]types.Function, error) {
 	var funcs []types.Function
-	for _, fn := range f.GetFunctions() {
+	for _, fn := range f.loadFunctions() {
 		if start >= fn.StartAddr && fn.StartAddr < end {
 			funcs = append(funcs, fn)
 		}
@@ -3021,6 +3076,16 @@ func (f *File) GetDyldExport(symbol string) (*trie.TrieExport, error) {
 
 // DyldExports returns the dyld export trie symbols
 func (f *File) DyldExports() ([]trie.TrieExport, error) {
+	exports, err := f.loadExports()
+	if len(exports) > 0 {
+		f.exportsExposed.Store(true)
+	}
+	return exports, err
+}
+
+// loadExports is DyldExports for callers that keep the exports private and
+// unchanged.
+func (f *File) loadExports() ([]trie.TrieExport, error) {
 	var err error
 	if f.exp != nil {
 		return f.exp, nil
@@ -3398,9 +3463,11 @@ func (f *File) DWARF() (*dwarf.Data, error) {
 	return d, nil
 }
 
+// GetBindInfo returns the binds of LC_DYLD_INFO(_ONLY). The result, or the
+// error if the bind info is malformed, is kept until ResetFixupsCache.
 func (f *File) GetBindInfo() (types.Binds, error) {
-	if f.binds != nil {
-		return f.binds, nil
+	if f.binds != nil || f.bindsErr != nil {
+		return f.binds, f.bindsErr
 	}
 	dinfo := f.DyldInfo()
 	if dinfo == nil {
@@ -3410,7 +3477,12 @@ func (f *File) GetBindInfo() (types.Binds, error) {
 		}
 		dinfo = &only.DyldInfo
 	}
+	f.binds, f.bindsErr = f.readBindInfo(dinfo)
+	return f.binds, f.bindsErr
+}
 
+// readBindInfo returns no binds unless every list can be read.
+func (f *File) readBindInfo(dinfo *DyldInfo) (types.Binds, error) {
 	var binds types.Binds
 	for _, list := range []struct {
 		name      string
@@ -3434,9 +3506,7 @@ func (f *File) GetBindInfo() (types.Binds, error) {
 		}
 		binds = append(binds, bs...)
 	}
-
-	f.binds = binds // cached only if every list was read
-	return f.binds, nil
+	return binds, nil
 }
 
 func (f *File) GetRebaseInfo() ([]types.Rebase, error) {
@@ -3627,31 +3697,49 @@ func (f *File) FindSymbolAddress(symbol string) (uint64, error) {
 	return 0, fmt.Errorf("symbol not found in macho symtab")
 }
 
+// FindAddressSymbols returns the symbols at addr: those of the symbol table in
+// table order, then those of the export trie in trie order.
+//
+// The first call indexes Symtab.Syms by address. Later calls index it again if
+// it was replaced or reordered or its length changed, but they can miss a Value
+// that was changed in place. They do see changes to the other fields.
 func (f *File) FindAddressSymbols(addr uint64) ([]Symbol, error) {
 	if f.Symtab == nil {
 		return nil, &FormatError{0, "missing symbol table", nil}
 	}
 	var syms []Symbol
-	for _, sym := range f.Symtab.Syms {
-		if sym.Value == addr {
-			syms = append(syms, sym)
-		}
+	for _, entry := range entriesAt(&f.symbolsByAddr, f.Symtab.Syms,
+		func(s *Symbol) uint64 { return s.Value }, addr) {
+		syms = append(syms, f.Symtab.Syms[entry.position])
 	}
-	if f.DyldExportsTrie() != nil && f.DyldExportsTrie().Size > 0 {
-		exports, err := f.DyldExports()
+	if dxt := f.DyldExportsTrie(); dxt != nil && dxt.Size > 0 {
+		exports, err := f.loadExports()
 		if err != nil {
 			return nil, fmt.Errorf("failed to get exports: %v", err)
 		}
-		for _, sym := range exports {
-			if sym.Address == addr {
-				syms = append(syms, Symbol{Name: sym.Name, Value: sym.Address})
-			}
-		}
+		syms = f.appendExportsAt(syms, exports, addr)
 	}
 	if len(syms) > 0 {
 		return syms, nil
 	}
 	return nil, fmt.Errorf("symbol(s) not found in macho symtab for addr %#x", addr)
+}
+
+// appendExportsAt appends the exports at addr, which must be those of f.
+func (f *File) appendExportsAt(syms []Symbol, exports []trie.TrieExport, addr uint64) []Symbol {
+	if f.exportsExposed.Load() {
+		for i := range exports {
+			if exports[i].Address == addr {
+				syms = append(syms, Symbol{Name: exports[i].Name, Value: addr})
+			}
+		}
+		return syms
+	}
+	for _, entry := range entriesAt(&f.exportsByAddr, exports,
+		func(e *trie.TrieExport) uint64 { return e.Address }, addr) {
+		syms = append(syms, Symbol{Name: exports[entry.position].Name, Value: addr})
+	}
+	return syms
 }
 
 // SetSwiftAutoDemangle toggles automatic demangling of Swift metadata strings when parsing structures.

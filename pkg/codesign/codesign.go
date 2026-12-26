@@ -8,9 +8,12 @@ import (
 	"crypto/sha512"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/bits"
+	"strconv"
 	"strings"
 
 	"github.com/blacktop/go-macho/pkg/codesign/types"
@@ -424,37 +427,75 @@ func readRuntimeData(r *bytes.Reader, cd *types.CodeDirectory, offset uint32) er
 func readHashSlots(r *bytes.Reader, cd *types.CodeDirectory, offset uint32) error {
 	hashSize := uint32(cd.Header.HashSize)
 	r.Seek(int64(offset+cd.Header.HashOffset-cd.Header.NSpecialSlots*hashSize), io.SeekStart)
+	special, err := readHashes(r, cd.Header.NSpecialSlots, hashSize)
+	if err != nil {
+		return err
+	}
+	code, err := readHashes(r, cd.Header.NCodeSlots, hashSize)
+	if err != nil {
+		return err
+	}
+
+	if count := cd.Header.NSpecialSlots; count > 0 {
+		cd.SpecialSlots = make([]types.SpecialSlot, 0, count)
+	}
 	for slot := cd.Header.NSpecialSlots; slot > 0; slot-- {
-		hash := make([]byte, hashSize)
-		if _, err := io.ReadFull(r, hash); err != nil {
-			return err
-		}
+		hash := hashAt(special, cd.Header.NSpecialSlots-slot, hashSize)
 		cd.SpecialSlots = append(cd.SpecialSlots, types.SpecialSlot{
 			Index: slot,
 			Hash:  hash,
 			Desc:  specialSlotDesc(cd, slot, hash),
 		})
 	}
+
 	pageSize := uint32(1 << cd.Header.PageSize)
-	for slot := uint32(0); slot < cd.Header.NCodeSlots; slot++ {
-		hash := make([]byte, hashSize)
-		if _, err := io.ReadFull(r, hash); err != nil {
-			return err
-		}
-		cslot := types.CodeSlot{
-			Index: slot,
-			Page:  slot * pageSize,
-			Hash:  hash,
-		}
-		if cd.Header.HashType == types.HASHTYPE_SHA256 &&
-			bytes.Equal(hash, types.NULL_PAGE_SHA256_HASH) {
-			cslot.Desc = fmt.Sprintf("Slot   %d (File page @0x%04X):\tNULL PAGE HASH", slot, cslot.Page)
-		} else {
-			cslot.Desc = fmt.Sprintf("Slot   %d (File page @0x%04X):\t%x", slot, cslot.Page, hash)
-		}
-		cd.CodeSlots = append(cd.CodeSlots, cslot)
+	if count := cd.Header.NCodeSlots; count > 0 {
+		cd.CodeSlots = make([]types.CodeSlot, 0, count)
+	}
+	var desc []byte
+	for i := uint32(0); i < cd.Header.NCodeSlots; i++ {
+		slot := types.CodeSlot{Index: i, Page: i * pageSize, Hash: hashAt(code, i, hashSize)}
+		desc = appendCodeSlotDesc(desc[:0], cd, &slot)
+		slot.Desc = string(desc)
+		cd.CodeSlots = append(cd.CodeSlots, slot)
 	}
 	return nil
+}
+
+// readHashes reads count hashes into one buffer.
+func readHashes(r *bytes.Reader, count, size uint32) ([]byte, error) {
+	hashes := make([]byte, uint64(count)*uint64(size))
+	_, err := io.ReadFull(r, hashes)
+	return hashes, err
+}
+
+// hashAt returns the hash at index in hashes. It has only its own capacity, so
+// appending to it does not overwrite the next one.
+func hashAt(hashes []byte, index, size uint32) []byte {
+	start := uint64(index) * uint64(size)
+	end := start + uint64(size)
+	return hashes[start:end:end]
+}
+
+// appendCodeSlotDesc appends "Slot   %d (File page @0x%04X):\t%x". It does not
+// use fmt because a large binary has tens of thousands of code slots.
+func appendCodeSlotDesc(buf []byte, cd *types.CodeDirectory, slot *types.CodeSlot) []byte {
+	buf = append(buf, "Slot   "...)
+	buf = strconv.AppendUint(buf, uint64(slot.Index), 10)
+	buf = append(buf, " (File page @0x"...)
+	const minPageDigits = 4
+	for digits := max((bits.Len32(slot.Page)+3)/4, minPageDigits); digits > 0; digits-- {
+		buf = append(buf, "0123456789ABCDEF"[slot.Page>>(4*(digits-1))&0xf])
+	}
+	buf = append(buf, "):\t"...)
+	if cd.Header.HashType == types.HASHTYPE_SHA256 &&
+		bytes.Equal(slot.Hash, types.NULL_PAGE_SHA256_HASH) {
+		return append(buf, "NULL PAGE HASH"...)
+	}
+	start := len(buf)
+	buf = append(buf, make([]byte, hex.EncodedLen(len(slot.Hash)))...)
+	hex.Encode(buf[start:], slot.Hash)
+	return buf
 }
 
 func specialSlotDesc(cd *types.CodeDirectory, slot uint32, hash []byte) string {

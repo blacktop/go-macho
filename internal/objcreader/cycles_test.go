@@ -259,3 +259,57 @@ func TestObjCAdoptedProtocolIsIndependent(t *testing.T) {
 		}
 	}
 }
+
+// adoptedReferencesFixture has three __objc_protorefs slots at 0x100, for the
+// protocols first, second and first. Both adopt a protocol that adopts another.
+func adoptedReferencesFixture(t *testing.T, first, second uint64) *macho.File {
+	t.Helper()
+	const adopted, inner = uint64(0x1800), uint64(0x1900)
+	data := make([]byte, 0x2000)
+	copy(data[0x200:], "Shared\x00")
+	for addr, adopts := range map[uint64]uint64{
+		first: adopted, second: adopted, adopted: inner, inner: 0,
+	} {
+		record := objc.ProtocolT{NameVMAddr: 0x200, Size: 72}
+		if adopts != 0 {
+			record.ProtocolsVMAddr = addr + 0x60
+			writeLETestData(t, data[addr+0x60:], uint64(1), adopts)
+		}
+		writeLETestData(t, data[addr:], record)
+	}
+	f := newObjCTestFile(t, data, objcSection("__DATA", "__objc_protorefs"))
+	writeLETestData(t, data[0x100:], first, second, first)
+	f.Sections[0].Addr, f.Sections[0].Size = 0x100, 24
+	return reopenFixture(t, f, data, macho.FileConfig{CacheReader: identityReader(data)})
+}
+
+func threeProtoReferences(t *testing.T, f *macho.File) (a, b, c *objc.Protocol) {
+	t.Helper()
+	refs, err := f.GetObjCProtoReferences()
+	if err != nil || len(refs) != 3 {
+		t.Fatalf("references = %v, err = %v", refs, err)
+	}
+	return refs[0x100], refs[0x108], refs[0x110]
+}
+
+func TestObjCProtoReferencesShareAdoptedProtocols(t *testing.T) {
+	const first, second = uint64(0x1000), uint64(0x1100)
+	f := adoptedReferencesFixture(t, first, second)
+	inner := func(p *objc.Protocol) *objc.Protocol { return &p.Prots[0].Prots[0] }
+
+	a, b, c := threeProtoReferences(t, f)
+	if a.Ptr != first || b.Ptr != second || c.Ptr != first {
+		t.Errorf("references = %#x, %#x, %#x", a.Ptr, b.Ptr, c.Ptr)
+	}
+	if inner(a) != inner(b) || inner(a) != inner(c) {
+		t.Error("the adopted protocol was copied once per reference")
+	}
+	if a == c {
+		t.Error("two references to one protocol share the protocol itself")
+	}
+
+	inner(a).Name = "caller"
+	if again, _, _ := threeProtoReferences(t, f); inner(again).Name != "Shared" {
+		t.Error("a later call returned the caller's change")
+	}
+}

@@ -112,12 +112,8 @@ func (f *Reader) readObjcProtocolTail(vmaddr uint64, raw []byte) error {
 // ownedProtocols holds, by address, the copies made so far for one result.
 type ownedProtocols map[uint64]*objc.Protocol
 
-// getObjcProtocol returns the caller's own copy of the protocol at vmaddr, or
-// nil if its record is unavailable.
-func (f *Reader) getObjcProtocol(vmaddr uint64) (*objc.Protocol, error) {
-	return f.getOwnedObjcProtocol(vmaddr, make(ownedProtocols))
-}
-
+// getOwnedObjcProtocol returns the caller's own copy of the protocol at vmaddr,
+// or nil if its record is unavailable.
 func (f *Reader) getOwnedObjcProtocol(
 	vmaddr uint64, owned ownedProtocols,
 ) (*objc.Protocol, error) {

@@ -2,7 +2,73 @@
 
 package swift
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// longSymbol is the mangled function main.aaa… whose name has length letters.
+func longSymbol(length int) (mangled, demangled string) {
+	name := strings.Repeat("a", length)
+	return fmt.Sprintf("$s4main%d%syyF", length, name), "main." + name + "() -> ()"
+}
+
+func TestDarwinDemangleLongNames(t *testing.T) {
+	engine := newDarwinEngine()
+	overhead := len("main.() -> ()")
+	for _, length := range []int{
+		cgoBufferSize - 1, cgoBufferSize, cgoBufferSize + 1,
+		cgoBufferSize + 10, cgoBufferSize + 11, 10 * cgoBufferSize, // 10 and 11: simplified
+	} {
+		mangled, want := longSymbol(length - overhead)
+		got, err := engine.Demangle(mangled)
+		if err != nil || got != want {
+			t.Errorf("name of %d bytes was demangled to %d bytes, err = %v", length, len(got), err)
+		}
+		// The simplified name has neither the module nor the result.
+		want = strings.TrimSuffix(strings.TrimPrefix(want, "main."), " -> ()")
+		simple, err := engine.DemangleSimple(mangled)
+		if err != nil || simple != want {
+			t.Errorf("simple name of %d bytes was demangled to %d bytes, err = %v",
+				len(want), len(simple), err)
+		}
+	}
+}
+
+func TestDarwinDemangleInvalidInput(t *testing.T) {
+	engine := newDarwinEngine()
+	if got, err := engine.Demangle("_main"); err != nil || got != "_main" {
+		t.Errorf("unmangled name = %q, %v", got, err)
+	}
+	for input, want := range map[string]string{"": "empty input", "\x00$s": "invalid arguments"} {
+		if _, err := engine.Demangle(input); err == nil || err.Error() != want {
+			t.Errorf("%q: err = %v, want %q", input, err, want)
+		}
+	}
+}
+
+// Names of different lengths must not leave bytes in each other's buffers.
+func TestDarwinDemangleConcurrently(t *testing.T) {
+	engine := newDarwinEngine()
+	var group sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		worker := worker
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for i := 0; i < 50; i++ {
+				mangled, want := longSymbol(1 + (worker*977+i*131)%6000)
+				if got, err := engine.Demangle(mangled); err != nil || got != want {
+					t.Errorf("name of %d bytes was demangled to %d bytes, err = %v",
+						len(want), len(got), err)
+				}
+			}
+		}()
+	}
+	group.Wait()
+}
 
 func TestDarwinEngineMatchesPureGo(t *testing.T) {
 	darwin := newDarwinEngine()
@@ -101,4 +167,14 @@ func TestDarwinEngineMatchesPureGo(t *testing.T) {
 	}
 
 	// TODO: add DemangleSimple parity once the simplified formatter matches libswiftDemangle output.
+}
+
+func BenchmarkDarwinDemangle(b *testing.B) {
+	engine := newDarwinEngine()
+	b.ReportAllocs()
+	for n := 0; n < b.N; n++ {
+		if _, err := engine.Demangle("_$s16DemangleFixtures7CounterC5valueSivg"); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

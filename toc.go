@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/blacktop/go-macho/types"
@@ -16,6 +17,24 @@ type FileTOC struct {
 	Loads     loads
 	Sections  []*types.Section
 	functions []types.Function
+
+	// functionsExposed is set once a caller can have functions, and so change
+	// them. Copies of the FileTOC share it because they share the functions. It
+	// is nil until setFunctions.
+	functionsExposed *atomic.Bool
+}
+
+// setFunctions caches funcs, which no caller has yet.
+func (t *FileTOC) setFunctions(funcs []types.Function) {
+	t.functionsExposed = new(atomic.Bool)
+	t.functions = funcs
+}
+
+// exposeFunctions records that a caller gets the cached functions, if any.
+func (t *FileTOC) exposeFunctions() {
+	if t.functionsExposed != nil {
+		t.functionsExposed.Store(true)
+	}
 }
 
 func (t *FileTOC) AddLoad(l Load) uint32 {

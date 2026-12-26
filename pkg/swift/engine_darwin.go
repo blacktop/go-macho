@@ -3,53 +3,28 @@
 package swift
 
 /*
-#include <stdio.h>
 #include <stdlib.h>
 #include <dlfcn.h>
 
-typedef size_t swift_demangle_getDemangledName(const char *MangledName, char *OutputBuffer, size_t Length);
-typedef size_t swift_demangle_getSimplifiedDemangledName(const char *MangledName, char *OutputBuffer, size_t Length);
+// Both functions return the length of the demangled name, even if it did not
+// fit in the output buffer, or 0 if the input is not a mangled name.
+typedef size_t (*swift_demangle_fn)(const char *MangledName, char *OutputBuffer, size_t Length);
 
-int SwiftDemangle(char *input, char *output, size_t length) {
-    if (input == NULL || input[0] == '\0' || output == NULL) {
-        return -3;
-    }
-
-    void *handle = dlopen("/usr/lib/swift/libswiftDemangle.dylib", RTLD_LAZY);
-    if (!handle) {
-        return -2;
-    }
-
-    swift_demangle_getDemangledName *fn = dlsym(handle, "swift_demangle_getDemangledName");
-    if (!fn) {
-        dlclose(handle);
-        return -1;
-    }
-
-    size_t ret = fn(input, output, length);
-    dlclose(handle);
-    return (int)ret;
+static void *openSwiftDemangle(void) {
+    return dlopen("/usr/lib/swift/libswiftDemangle.dylib", RTLD_LAZY);
 }
 
-int SwiftDemangleSimple(char *input, char *output, size_t length) {
-    if (input == NULL || input[0] == '\0' || output == NULL) {
-        return -3;
-    }
+static swift_demangle_fn findDemangledName(void *handle) {
+    return (swift_demangle_fn)dlsym(handle, "swift_demangle_getDemangledName");
+}
 
-    void *handle = dlopen("/usr/lib/swift/libswiftDemangle.dylib", RTLD_LAZY);
-    if (!handle) {
-        return -2;
-    }
+static swift_demangle_fn findSimplifiedDemangledName(void *handle) {
+    return (swift_demangle_fn)dlsym(handle, "swift_demangle_getSimplifiedDemangledName");
+}
 
-    swift_demangle_getSimplifiedDemangledName *fn = dlsym(handle, "swift_demangle_getSimplifiedDemangledName");
-    if (!fn) {
-        dlclose(handle);
-        return -1;
-    }
-
-    size_t ret = fn(input, output, length);
-    dlclose(handle);
-    return (int)ret;
+static size_t callSwiftDemangle(
+    swift_demangle_fn fn, const char *input, char *output, size_t length) {
+    return fn(input, output, length);
 }
 */
 import "C"
@@ -57,18 +32,35 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"unsafe"
 )
 
-const (
-	cgoNoop       = 0
-	cgoError      = -1
-	cgoNoDylib    = -2
-	cgoBadArgs    = -3
-	cgoBufferSize = 4096
-)
+const cgoBufferSize = 4096
 
-type cgoDemangleFunc func(*C.char, *C.char, C.size_t) C.int
+// cgoBufferPool reuses the output buffers, which fit all but the longest names.
+var cgoBufferPool = sync.Pool{
+	New: func() any { return new([cgoBufferSize]byte) },
+}
+
+// swiftDemangleLibrary holds the functions of libswiftDemangle.dylib.
+type swiftDemangleLibrary struct {
+	full       C.swift_demangle_fn
+	simplified C.swift_demangle_fn
+	err        error
+}
+
+// loadSwiftDemangle opens the library once and never closes it.
+var loadSwiftDemangle = sync.OnceValue(func() swiftDemangleLibrary {
+	handle := C.openSwiftDemangle()
+	if handle == nil {
+		return swiftDemangleLibrary{err: errors.New("libswiftDemangle.dylib not found")}
+	}
+	return swiftDemangleLibrary{
+		full:       C.findDemangledName(handle),
+		simplified: C.findSimplifiedDemangledName(handle),
+	}
+})
 
 type darwinEngine struct{}
 
@@ -84,15 +76,13 @@ func newDarwinEngine() engine {
 }
 
 func (e *darwinEngine) Demangle(input string) (string, error) {
-	return callSwiftDemangle(func(in, out *C.char, length C.size_t) C.int {
-		return C.SwiftDemangle(in, out, length)
-	}, input)
+	library := loadSwiftDemangle()
+	return library.demangle(library.full, input)
 }
 
 func (e *darwinEngine) DemangleSimple(input string) (string, error) {
-	return callSwiftDemangle(func(in, out *C.char, length C.size_t) C.int {
-		return C.SwiftDemangleSimple(in, out, length)
-	}, input)
+	library := loadSwiftDemangle()
+	return library.demangle(library.simplified, input)
 }
 
 func (e *darwinEngine) DemangleType(input string) (string, error) {
@@ -104,39 +94,43 @@ func (e *darwinEngine) DemangleType(input string) (string, error) {
 	//
 	// Type demangling uses the same getDemangledName function
 	// The Swift runtime handles both symbols and types through the same entry point
-	return callSwiftDemangle(func(in, out *C.char, length C.size_t) C.int {
-		return C.SwiftDemangle(in, out, length)
-	}, input)
+	return e.Demangle(input)
 }
 
-func callSwiftDemangle(fn cgoDemangleFunc, input string) (string, error) {
+func (l swiftDemangleLibrary) demangle(fn C.swift_demangle_fn, input string) (string, error) {
 	if input == "" {
 		return "", fmt.Errorf("empty input")
 	}
-
-	out := (*C.char)(C.malloc(cgoBufferSize))
-	defer C.free(unsafe.Pointer(out))
+	if input[0] == 0 { // empty as a C string
+		return "", errors.New("invalid arguments")
+	}
+	if l.err != nil {
+		return "", l.err
+	}
+	if fn == nil {
+		return "", errors.New("swift demangle call failed")
+	}
 
 	cstr := C.CString(input)
 	defer C.free(unsafe.Pointer(cstr))
 
-	ret := fn(cstr, out, C.size_t(cgoBufferSize))
-	if int(ret) > cgoNoop {
-		return C.GoString(out), nil
-	}
+	pooled := cgoBufferPool.Get().(*[cgoBufferSize]byte)
+	defer cgoBufferPool.Put(pooled)
 
-	var err error
-	switch int(ret) {
-	case cgoBadArgs:
-		err = errors.New("invalid arguments")
-	case cgoNoDylib:
-		err = errors.New("libswiftDemangle.dylib not found")
-	case cgoNoop:
-		return input, nil
-	case cgoError:
-		fallthrough
-	default:
-		err = errors.New("swift demangle call failed")
+	out := pooled[:]
+	length := callSwiftDemangle(fn, cstr, out)
+	if length >= len(out) {
+		// The name was cut to fit, but length is what it needs.
+		out = make([]byte, length+1)
+		length = callSwiftDemangle(fn, cstr, out)
 	}
-	return "", err
+	if length == 0 { // not a mangled name
+		return input, nil
+	}
+	return C.GoString((*C.char)(unsafe.Pointer(&out[0]))), nil
+}
+
+func callSwiftDemangle(fn C.swift_demangle_fn, input *C.char, out []byte) int {
+	return int(C.callSwiftDemangle(
+		fn, input, (*C.char)(unsafe.Pointer(&out[0])), C.size_t(len(out))))
 }
