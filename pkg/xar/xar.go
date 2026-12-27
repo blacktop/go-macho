@@ -377,14 +377,21 @@ func (r *Reader) readCertificates(encoded []string) error {
 	return nil
 }
 
-// This is a convenience method that returns true if the opened XAR archive
-// has a signature. Internally, it checks whether there is at least one certificate.
+// HasSignature reports whether the archive has a signature with at least one
+// certificate that could be parsed, so Certificates is not empty. It does not
+// report whether the signature is valid; see [Reader.ValidSignature].
+//
+// It returns false both for an unsigned archive, where SignatureError is nil,
+// and for one whose signature could not be read as far as its first
+// certificate, where SignatureError holds the cause.
 func (r *Reader) HasSignature() bool {
 	return len(r.Certificates) > 0
 }
 
-// This is a convenience method that returns true of the signature if the
-// opened XAR archive was successfully verified.
+// ValidSignature reports whether the archive has a signature and that signature
+// was successfully verified. It returns false for an unsigned archive, where
+// HasSignature returns false and SignatureError is nil. If the archive has a
+// signature that is not valid, SignatureError holds the cause.
 //
 // For a signature to be valid, it must have been signed by the leaf certificate
 // in the certificate chain of the archive.
@@ -394,19 +401,17 @@ func (r *Reader) HasSignature() bool {
 // signature of each certificate can be verified against the public key of the
 // certificate following it.
 //
-// The Reader does not do anything to check whether the leaf certificate and/or
-// any intermediate certificates are trusted. It is up to users of this package
-// to determine whether they wish to trust a given certificate chain.
-// If an archive has a signature, the certificate chain of the archive can be
-// accessed through the Certificates field of the Reader.
+// The signature covers the table of contents, including the checksum of each
+// file, but the contents of the files are not checked here. Use
+// [File.VerifyChecksum] to check them.
 //
-// Internally, this method checks whether the SignatureError field is non-nil.
-//
-// If the signature is not valid, and the XAR file has a signature, the
-// SignatureError field of the Reader can be used to determine a possible
-// cause.
+// A valid signature does not establish trust in the signer: anyone can sign an
+// archive with a certificate of their own. The Reader does not check whether the
+// leaf certificate and/or any intermediate certificates are trusted. It is up to
+// users of this package to determine whether they wish to trust the certificate
+// chain, which is in the Certificates field of the Reader.
 func (r *Reader) ValidSignature() bool {
-	return r.SignatureError == nil
+	return r.HasSignature() && r.SignatureError == nil
 }
 
 func xmlFileToFileInfo(xmlFile *xmlFile) (fi FileInfo, err error) {
