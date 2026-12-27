@@ -70,13 +70,8 @@ func ReadDataAt(r io.ReaderAt, n uint64, off int64) ([]byte, error) {
 
 	if n < chunk {
 		buf := make([]byte, n)
-		_, err := r.ReadAt(buf, off)
-		if err != nil {
-			// io.SectionReader can return EOF for n == 0,
-			// but for our purposes that is a success.
-			if err != io.EOF || n > 0 {
-				return nil, err
-			}
+		if err := readFullAt(r, buf, off); err != nil {
+			return nil, err
 		}
 		return buf, nil
 	}
@@ -85,8 +80,7 @@ func ReadDataAt(r io.ReaderAt, n uint64, off int64) ([]byte, error) {
 	buf1 := make([]byte, chunk)
 	for n > 0 {
 		next := min(n, chunk)
-		_, err := r.ReadAt(buf1[:next], off)
-		if err != nil {
+		if err := readFullAt(r, buf1[:next], off); err != nil {
 			return nil, err
 		}
 		buf = append(buf, buf1[:next]...)
@@ -94,6 +88,16 @@ func ReadDataAt(r io.ReaderAt, n uint64, off int64) ([]byte, error) {
 		off += int64(next)
 	}
 	return buf, nil
+}
+
+// readFullAt fills buf from off. An io.ReaderAt may return io.EOF with a read
+// that ends at the end of its data, which is a success if buf is full.
+func readFullAt(r io.ReaderAt, buf []byte, off int64) error {
+	n, err := r.ReadAt(buf, off)
+	if err == io.EOF && n == len(buf) {
+		return nil
+	}
+	return err
 }
 
 // SliceCapWithSize returns the capacity to use when allocating a slice.

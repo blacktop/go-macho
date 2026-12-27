@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"testing"
 
+	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/go-macho/types/swift"
 )
 
@@ -86,6 +88,52 @@ func TestSwiftRecordCountPastSection(t *testing.T) {
 			f := swiftSectionFixture(t, tc.section, tc.content)
 			requireErrorContains(t, tc.read(f), tc.want)
 		})
+	}
+}
+
+// eagerEOFReader returns io.EOF already with a read that ends at the end of the
+// data, as an io.ReaderAt may do, less the last cut bytes of that read.
+type eagerEOFReader struct {
+	*bytes.Reader
+	cut int
+}
+
+func (r eagerEOFReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.Reader.ReadAt(p, off)
+	if err == nil && off+int64(n) == r.Size() {
+		return n - r.cut, io.EOF
+	}
+	return n, err
+}
+
+// The larger section is read in two parts.
+func TestSwiftSectionAtEOF(t *testing.T) {
+	const offset, tail = 0x1000, "one\x00two\x00"
+	for _, padding := range []int{0, 10 << 20} {
+		size := uint64(padding + len(tail))
+		section := types.Section64{Addr: offset, Size: size, Offset: offset}
+		copy(section.Name[:], "__swift5_reflstr")
+		copy(section.Seg[:], "__TEXT")
+		data, _ := machOImage(t, types.FileHeader{Type: types.MH_EXECUTE}, offset+padding,
+			segment64("__TEXT", 0, offset+size, 0, offset+size, 1), section)
+		data = append(data, tail...)
+
+		read := func(cut int) (map[uint64]string, error) {
+			f, err := NewFile(eagerEOFReader{bytes.NewReader(data), cut})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return f.GetSwiftReflectionStrings()
+		}
+		first := offset + uint64(padding)
+		want := map[uint64]string{first: "one", first + 4: "two"}
+		if got, err := read(0); err != nil || !maps.Equal(got, want) {
+			t.Errorf("%#x bytes: strings = %v, err = %v, want %v", size, got, err, want)
+		}
+		if got, err := read(1); !errors.Is(err, io.EOF) {
+			t.Errorf("%#x bytes, last one missing: strings = %v, err = %v, want %v",
+				size, got, err, io.EOF)
+		}
 	}
 }
 
