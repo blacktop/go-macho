@@ -3,6 +3,7 @@ package codesign
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -185,5 +186,141 @@ func TestParseCodeSignatureDataSlots(t *testing.T) {
 		types.CSSLOT_LIBRARY_CONSTRAINT, testBlob(types.MAGIC_BLOBWRAPPER, "wrong magic")}))
 	if err == nil || !strings.Contains(err.Error(), "invalid") {
 		t.Errorf("wrong magic error = %v", err)
+	}
+}
+
+func TestParseCodeSignatureBlobCountPastData(t *testing.T) {
+	for _, tc := range []struct {
+		count uint32
+		want  string
+	}{
+		{2, "index of 2 blobs takes 16 bytes but the code signature has 8 left"},
+		{1<<32 - 1,
+			"index of 4294967295 blobs takes 34359738360 bytes but the code signature has 8 left"},
+	} {
+		signature := signatureWithSlots(testSlot{kind: types.CSSLOT_INFOSLOT})
+		binary.BigEndian.PutUint32(signature[8:], tc.count)
+		if _, err := ParseCodeSignature(signature); err == nil || err.Error() != tc.want {
+			t.Errorf("err = %v, want %q", err, tc.want)
+		}
+	}
+}
+
+// Slots that share a blob would each take the memory that it needs.
+func TestParseCodeSignatureSharedBlobs(t *testing.T) {
+	for _, slot := range []testSlot{
+		{types.CSSLOT_CODEDIRECTORY, testCodeDirectory(t, nil)},
+		{types.CSSLOT_ENTITLEMENTS,
+			testBlob(types.MAGIC_EMBEDDED_ENTITLEMENTS, strings.Repeat("x", 64))},
+	} {
+		signature := signatureWithSlots(slot, slot)
+		if _, err := ParseCodeSignature(signature); err != nil {
+			t.Errorf("%s: %v", slot.kind, err)
+		}
+		signature = signatureWithSlots(slot, testSlot{kind: slot.kind})
+		copy(signature[24:28], signature[16:20]) // the offset of the first blob
+		want := fmt.Sprintf("blobs overlap: the first ones take %d bytes of the %d-byte",
+			2*len(slot.blob), len(signature))
+		if _, err := ParseCodeSignature(signature); err == nil ||
+			!strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", slot.kind, err, want)
+		}
+	}
+}
+
+// The blob after a code directory has what its offsets ask for, but they must
+// stay in the directory.
+func TestParseCodeDirectoryUsesOnlyItsBlob(t *testing.T) {
+	next := testSlot{types.CSSLOT_ENTITLEMENTS,
+		testBlob(types.MAGIC_EMBEDDED_ENTITLEMENTS, "<plist/>\x00")}
+	directory := testCodeDirectory(t, nil)
+	past := uint32(len(directory) + 8)
+	for name, change := range map[string]func(*types.CdEarliest){
+		"":           nil,
+		"identifier": func(h *types.CdEarliest) { h.IdentOffset = past },
+	} {
+		_, err := ParseCodeSignature(signatureWithSlots(
+			testSlot{types.CSSLOT_CODEDIRECTORY, testCodeDirectory(t, change)}, next))
+		if (err != nil) != (name != "") {
+			t.Errorf("%q outside the directory: err = %v", name, err)
+		}
+	}
+}
+
+const testLinkage = "linkage data"
+
+// newestCodeDirectory has the fields of every version, the identifier "a", the
+// team "t" and the linkage data, which follow each other.
+type newestCodeDirectory struct {
+	types.CdEarliest
+	types.CdScatter
+	types.CdTeamID
+	types.CdCodeLimit64
+	types.CdExecSeg
+	types.CdRuntime
+	types.CdLinkage
+	Strings [4]byte
+	Linkage [len(testLinkage)]byte
+}
+
+func parseNewestCodeDirectory(change func(*newestCodeDirectory)) (types.CodeDirectory, error) {
+	var cd newestCodeDirectory
+	strings := uint32(8 + binary.Size(cd) - len(cd.Strings) - len(cd.Linkage))
+	cd.CdEarliest = types.CdEarliest{
+		Version: types.SUPPORTS_LINKAGE, IdentOffset: strings, HashOffset: strings,
+		HashSize: types.HASH_SIZE_SHA256, HashType: types.HASHTYPE_SHA256,
+	}
+	cd.TeamOffset = strings + 2
+	cd.LinkageOffset, cd.LinkageSize = strings+4, uint32(len(testLinkage))
+	copy(cd.Strings[:], "a\x00t\x00")
+	copy(cd.Linkage[:], testLinkage)
+	change(&cd)
+
+	var payload bytes.Buffer
+	if err := binary.Write(&payload, binary.BigEndian, cd); err != nil {
+		return types.CodeDirectory{}, err
+	}
+	cs, err := ParseCodeSignature(signatureWithSlots(testSlot{types.CSSLOT_CODEDIRECTORY,
+		testBlob(types.MAGIC_CODEDIRECTORY, payload.String())}))
+	if err != nil {
+		return types.CodeDirectory{}, err
+	}
+	return cs.CodeDirectories[0], nil
+}
+
+func TestParseNewestCodeDirectory(t *testing.T) {
+	cd, err := parseNewestCodeDirectory(func(*newestCodeDirectory) {})
+	if err != nil || cd.ID != "a" || cd.TeamID != "t" || string(cd.LinkageData) != testLinkage {
+		t.Fatalf("code directory = %+v, err = %v", cd, err)
+	}
+}
+
+// The blob is at offset 0x14, so every offset here wraps to 4 or less in 32 bits.
+func TestParseCodeDirectoryOutsideData(t *testing.T) {
+	const wraps = 1<<32 - 0x10
+	for _, tc := range []struct {
+		name   string
+		change func(*newestCodeDirectory)
+		want   string
+	}{
+		{"linkage size", func(cd *newestCodeDirectory) { cd.LinkageSize++ },
+			"size 13 exceeds the 12 bytes left"},
+		{"largest linkage size", func(cd *newestCodeDirectory) { cd.LinkageSize = 1<<32 - 1 },
+			"size 4294967295 exceeds the 12 bytes left"},
+		{"linkage", func(cd *newestCodeDirectory) { cd.LinkageOffset = wraps },
+			"failed to read SUPPORTS_LINKAGE @ 0x100000004: size 12 exceeds the 0 bytes left"},
+		{"scatter", func(cd *newestCodeDirectory) { cd.ScatterOffset = wraps },
+			"failed to read SUPPORTS_SCATTER @ 0x100000004: EOF"},
+		{"team", func(cd *newestCodeDirectory) { cd.TeamOffset = wraps },
+			"failed to read SUPPORTS_TEAMID @ 0x100000004: EOF"},
+		{"identifier", func(cd *newestCodeDirectory) { cd.IdentOffset = wraps },
+			"failed to read CodeDirectory ID at: 4294967300: EOF"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseNewestCodeDirectory(tc.change)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

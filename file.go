@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -74,6 +75,9 @@ type File struct {
 	sr     types.MachoReader
 	cr     types.MachoReader
 	closer io.Closer
+
+	allSegments      Segments // as NewFile found them, with only the extents of excluded ones
+	segmentsExcluded bool     // FileConfig left out a segment command, so Loads lacks it
 
 	customAddressReader    bool // the active reader or address map was supplied through FileConfig
 	customPointerConverter bool // FileConfig supplied the pointer representation's decoder
@@ -200,10 +204,6 @@ func (f *File) configureVMAddrConverter(vma types.VMAddrConverter) {
 // NewFile creates a new File for accessing a Mach-O binary in an underlying reader.
 // The Mach-O binary is expected to start at position 0 in the ReaderAt.
 func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
-	var loadIncluding []types.LoadCmd
-	var loadExcluding []types.LoadCmd
-	var stringTableLookup func(int64, uint64) (func(uint64) string, error)
-
 	f := new(File)
 
 	f.swift = make(map[uint64]any)
@@ -217,30 +217,49 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 	f.sr = types.NewCustomSectionReader(r, f.vma, 0, 1<<63-1)
 	f.cr = f.sr
 
-	if config != nil {
-		f.customAddressReader = config[0].SectionReader != nil ||
-			config[0].CacheReader != nil || config[0].VMAddrConverter.VMAddr2Offet != nil
-		f.customPointerConverter = config[0].VMAddrConverter.Converter != nil
-		if config[0].SectionReader != nil {
-			f.sr = config[0].SectionReader
-			f.sr.Seek(config[0].Offset, io.SeekStart)
-			f.cr = f.sr
-		}
-		if config[0].CacheReader != nil {
-			f.cr = config[0].CacheReader
-		}
-		f.configureVMAddrConverter(config[0].VMAddrConverter)
-		loadIncluding = config[0].LoadIncluding
-		loadExcluding = config[0].LoadExcluding
-		f.sharedCacheRelativeSelectorBaseVMAddress = config[0].RelativeSelectorBase
-		stringTableLookup = config[0].StringTableLookup
+	var cfg FileConfig
+	if len(config) > 0 {
+		cfg = config[0]
+		f.configure(cfg)
 	}
 
-	// Read and decode Mach magic to determine byte order, size.
-	// Magic32 and Magic64 differ only in the bottom bit.
+	if err := f.readMagic(r); err != nil {
+		return nil, err
+	}
+
+	// Read entire file header.
+	if err := binary.Read(f.sr, f.ByteOrder, &f.FileHeader); err != nil {
+		return nil, fmt.Errorf("failed to parse header: %v", err)
+	}
+
+	if err := f.readLoads(r, cfg); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func (f *File) configure(config FileConfig) {
+	f.customAddressReader = config.SectionReader != nil ||
+		config.CacheReader != nil || config.VMAddrConverter.VMAddr2Offet != nil
+	f.customPointerConverter = config.VMAddrConverter.Converter != nil
+	if config.SectionReader != nil {
+		f.sr = config.SectionReader
+		f.sr.Seek(config.Offset, io.SeekStart)
+		f.cr = f.sr
+	}
+	if config.CacheReader != nil {
+		f.cr = config.CacheReader
+	}
+	f.configureVMAddrConverter(config.VMAddrConverter)
+	f.sharedCacheRelativeSelectorBaseVMAddress = config.RelativeSelectorBase
+}
+
+// readMagic reads and decodes the Mach magic to determine byte order and size.
+// Magic32 and Magic64 differ only in the bottom bit.
+func (f *File) readMagic(r io.ReaderAt) error {
 	var ident [4]byte
 	if _, err := r.ReadAt(ident[0:], 0); err != nil {
-		return nil, fmt.Errorf("failed to parse magic: %v", err)
+		return fmt.Errorf("failed to parse magic: %v", err)
 	}
 	be := binary.BigEndian.Uint32(ident[0:])
 	le := binary.LittleEndian.Uint32(ident[0:])
@@ -252,1224 +271,822 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 		f.ByteOrder = binary.LittleEndian
 		f.Magic = types.Magic(le)
 	default:
-		return nil, &FormatError{0, "invalid magic number", nil}
+		return &FormatError{0, "invalid magic number", nil}
 	}
+	return nil
+}
 
-	// Read entire file header.
-	if err := binary.Read(f.sr, f.ByteOrder, &f.FileHeader); err != nil {
-		return nil, fmt.Errorf("failed to parse header: %v", err)
-	}
-
-	// Then load commands.
+// readLoads reads the load commands that config selects.
+func (f *File) readLoads(r io.ReaderAt, config FileConfig) error {
 	offset := int64(types.FileHeaderSize32)
 	if f.Magic == types.Magic64 {
 		offset = types.FileHeaderSize64
 	}
 	dat, err := saferio.ReadDataAt(r, uint64(f.SizeCommands), offset)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	c := saferio.SliceCap[Load](uint64(f.NCommands))
 	if c < 0 {
-		return nil, &FormatError{offset, "too many load commands", nil}
+		return &FormatError{offset, "too many load commands", nil}
 	}
 	f.Loads = make([]Load, 0, c)
-	bo := f.ByteOrder
 	for i := uint32(0); i < f.NCommands; i++ {
-		// Each load command begins with uint32 command and length.
-		if len(dat) < 8 {
-			return nil, &FormatError{offset, "command block too small", nil}
+		cmd, siz, err := f.loadHeader(dat, offset)
+		if err != nil {
+			return err
 		}
-		cmd, siz := types.LoadCmd(bo.Uint32(dat[0:4])), bo.Uint32(dat[4:8])
-		if siz < 8 || siz > uint32(len(dat)) {
-			return nil, &FormatError{offset, "invalid command block size", nil}
-		}
-
-		var cmddat []byte
-		cmddat, dat = dat[0:siz], dat[siz:]
 		offset += int64(siz)
-		var s *Segment
-
-		// skip unwanted load commands
-		if len(loadIncluding) > 0 && !loadInSlice(cmd, loadIncluding) {
-			continue
-		} else if loadInSlice(cmd, loadExcluding) {
-			continue
+		d := &loadDecoder{
+			f: f, r: r, stringTableLookup: config.StringTableLookup,
+			cmd: cmd, data: LoadBytes(dat[0:siz]), offset: offset,
 		}
-
-		switch cmd {
-		default:
-			log.Printf("found NEW load command: %s (please let the author know via https://github.com/blacktop/go-macho/issues)", cmd)
-			f.Loads = append(f.Loads, LoadCmdBytes{types.LoadCmd(cmd), LoadBytes(cmddat)})
-		case types.LC_SEGMENT:
-			var seg32 types.Segment32
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &seg32); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SEGMENT: %v", err)
-			}
-			s = new(Segment)
-			s.LoadBytes = cmddat
-			s.LoadCmd = cmd
-			s.Len = siz
-			s.Name = cstring(seg32.Name[0:])
-			s.Addr = uint64(seg32.Addr)
-			s.Memsz = uint64(seg32.Memsz)
-			s.Offset = uint64(seg32.Offset)
-			s.Filesz = uint64(seg32.Filesz)
-			s.Maxprot = seg32.Maxprot
-			s.Prot = seg32.Prot
-			s.Nsect = seg32.Nsect
-			s.Flag = seg32.Flag
-			s.Firstsect = uint32(len(f.Sections))
-			for i := 0; i < int(s.Nsect); i++ {
-				var sh32 types.Section32
-				if err := binary.Read(b, bo, &sh32); err != nil {
-					return nil, fmt.Errorf("failed to read Section32: %v", err)
-				}
-				sh := new(types.Section)
-				sh.Type = 32
-				sh.Name = cstring(sh32.Name[0:])
-				sh.Seg = cstring(sh32.Seg[0:])
-				sh.Addr = uint64(sh32.Addr)
-				sh.Size = uint64(sh32.Size)
-				sh.Offset = sh32.Offset
-				sh.Align = sh32.Align
-				sh.Reloff = sh32.Reloff
-				sh.Nreloc = sh32.Nreloc
-				sh.Flags = sh32.Flags
-				sh.Reserved1 = sh32.Reserve1
-				sh.Reserved2 = sh32.Reserve2
-				sh.SetReaders(f.cr, io.NewSectionReader(&addrReaderAt{f.cr, sh.Addr}, 0, int64(sh.Size)))
-				if err := f.pushSection(sh, f.cr); err != nil {
-					return nil, fmt.Errorf("failed to pushSection32: %v", err)
-				}
-				s.sections = append(s.sections, sh)
-			}
-			f.Loads = append(f.Loads, s)
-		case types.LC_SEGMENT_64:
-			var seg64 types.Segment64
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &seg64); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SEGMENT_64: %v", err)
-			}
-			s = new(Segment)
-			s.LoadBytes = cmddat
-			s.LoadCmd = cmd
-			s.Len = siz
-			s.Name = cstring(seg64.Name[0:])
-			s.Addr = seg64.Addr
-			s.Memsz = seg64.Memsz
-			s.Offset = seg64.Offset
-			s.Filesz = seg64.Filesz
-			s.Maxprot = seg64.Maxprot
-			s.Prot = seg64.Prot
-			s.Nsect = seg64.Nsect
-			s.Flag = seg64.Flag
-			s.Firstsect = uint32(len(f.Sections))
-			for i := 0; i < int(s.Nsect); i++ {
-				var sh64 types.Section64
-				if err := binary.Read(b, bo, &sh64); err != nil {
-					return nil, fmt.Errorf("failed to read Section64: %v", err)
-				}
-				sh := new(types.Section)
-				sh.Type = 64
-				sh.Name = cstring(sh64.Name[0:])
-				sh.Seg = cstring(sh64.Seg[0:])
-				sh.Addr = sh64.Addr
-				sh.Size = sh64.Size
-				sh.Offset = sh64.Offset
-				sh.Align = sh64.Align
-				sh.Reloff = sh64.Reloff
-				sh.Nreloc = sh64.Nreloc
-				sh.Flags = sh64.Flags
-				sh.Reserved1 = sh64.Reserve1
-				sh.Reserved2 = sh64.Reserve2
-				sh.Reserved3 = sh64.Reserve3
-				sh.SetReaders(f.cr, io.NewSectionReader(&addrReaderAt{f.cr, sh.Addr}, 0, int64(sh.Size)))
-				if err := f.pushSection(sh, f.cr); err != nil {
-					return nil, fmt.Errorf("failed to pushSection64: %v", err)
-				}
-				s.sections = append(s.sections, sh)
-			}
-			f.Loads = append(f.Loads, s)
-		case types.LC_SYMTAB:
-			var hdr types.SymtabCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SYMTAB: %v", err)
-			}
-			var nameAt func(uint64) string
-			if stringTableLookup != nil {
-				nameAt, err = stringTableLookup(int64(hdr.Stroff), uint64(hdr.Strsize))
-				if err != nil {
-					return nil, fmt.Errorf("failed to look up string table at Stroff=%#x; %w", int64(hdr.Stroff), err)
-				}
-			}
-			if nameAt == nil { // no lookup configured, or it declined this table
-				strtab, err := saferio.ReadDataAt(f.cr, uint64(hdr.Strsize), int64(hdr.Stroff))
-				if err != nil {
-					return nil, fmt.Errorf("failed to read data at Stroff=%#x; %v", int64(hdr.Stroff), err)
-				}
-				nameAt = func(off uint64) string { return cstring(strtab[off:]) }
-			}
-			var symsz int
-			if f.Magic == types.Magic64 {
-				symsz = 16
-			} else {
-				symsz = 12
-			}
-			symdat, err := saferio.ReadDataAt(f.cr, uint64(hdr.Nsyms)*uint64(symsz), int64(hdr.Symoff))
-			if err != nil {
-				return nil, fmt.Errorf("failed to read data at Symoff=%#x; %v", int64(hdr.Symoff), err)
-			}
-			st, err := f.parseSymtab(symdat, nameAt, cmddat, &hdr, offset)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read parseSymtab: %w", err)
-			}
-			st.LoadBytes = cmddat
-			st.LoadCmd = cmd
-			st.Len = siz
-			f.Loads = append(f.Loads, st)
-			f.Symtab = st
-		case types.LC_SYMSEG:
-			var led types.SymsegCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SYMSEG: %v", err)
-			}
-
-			l := new(SymSeg)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_THREAD:
-			var t types.ThreadCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &t); err != nil {
-				return nil, fmt.Errorf("failed to read LC_THREAD: %v", err)
-			}
-			l := new(Thread)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.bo = bo
-			if f.isArm() || f.isArm64() || f.isArm64e() {
-				l.IsArm = true
-			}
-			for {
-				var thread types.ThreadState
-				err := binary.Read(b, bo, &thread.Flavor)
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					return nil, fmt.Errorf("failed to read LC_THREAD flavor: %v", err)
-				}
-				if err := binary.Read(b, bo, &thread.Count); err != nil {
-					return nil, fmt.Errorf("failed to read LC_THREAD count: %v", err)
-				}
-				thread.Data = make([]byte, thread.Count*uint32(binary.Size(uint32(0))))
-				if _, err := io.ReadFull(b, thread.Data); err != nil {
-					return nil, fmt.Errorf("failed to read LC_THREAD state struct data: %v", err)
-				}
-				l.Threads = append(l.Threads, thread)
-			}
-			f.Loads = append(f.Loads, l)
-		case types.LC_UNIXTHREAD:
-			var ut types.UnixThreadCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &ut); err != nil {
-				return nil, fmt.Errorf("failed to read LC_UNIXTHREAD: %v", err)
-			}
-			l := new(UnixThread)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.bo = bo
-			if f.isArm() || f.isArm64() || f.isArm64e() {
-				l.IsArm = true
-			}
-			for {
-				var thread types.ThreadState
-				err := binary.Read(b, bo, &thread.Flavor)
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					return nil, fmt.Errorf("failed to read LC_UNIXTHREAD flavor: %v", err)
-				}
-				if err := binary.Read(b, bo, &thread.Count); err != nil {
-					return nil, fmt.Errorf("failed to read LC_UNIXTHREAD count: %v", err)
-				}
-				thread.Data = make([]byte, thread.Count*uint32(binary.Size(uint32(0))))
-				if _, err := io.ReadFull(b, thread.Data); err != nil {
-					return nil, fmt.Errorf("failed to read LC_UNIXTHREAD state struct data: %v", err)
-				}
-				l.Threads = append(l.Threads, thread)
-			}
-			f.Loads = append(f.Loads, l)
-		case types.LC_LOADFVMLIB:
-			var hdr types.LoadFvmLibCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_LOADFVMLIB: %v", err)
-			}
-			l := new(LoadFvmlib)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			l.MinorVersion = hdr.MinorVersion
-			l.HeaderAddr = hdr.HeaderAddr
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in LC_LOADFVMLIB command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_IDFVMLIB:
-			var hdr types.IDFvmLibCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_IDFVMLIB: %v", err)
-			}
-			l := new(IDFvmlib)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			l.MinorVersion = hdr.MinorVersion
-			l.HeaderAddr = hdr.HeaderAddr
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in LC_IDFVMLIB command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_IDENT:
-			var hdr types.IdentCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_IDENT: %v", err)
-			}
-			l := new(Ident)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			data := cmddat[binary.Size(hdr):]
-			if len(data) > 0 && data[len(data)-1] != 0 {
-				return nil, &FormatError{offset, "unterminated string in LC_IDENT command", nil}
-			}
-			data = bytes.TrimRight(data, "\x00")
-			for len(data) > 0 {
-				end := bytes.IndexByte(data, 0)
-				if end < 0 {
-					l.StrTable = append(l.StrTable, string(data))
-					break
-				}
-				l.StrTable = append(l.StrTable, string(data[:end]))
-				data = data[end+1:]
-			}
-			f.Loads = append(f.Loads, l)
-		case types.LC_FVMFILE:
-			var hdr types.FvmFileCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_FVMFILE: %v", err)
-			}
-			l := new(FvmFile)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			l.HeaderAddr = hdr.HeaderAddr
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in LC_FVMFILE command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_PREPAGE:
-			var hdr types.PrePageCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_PREPAGE: %v", err)
-			}
-			l := new(Prepage)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			f.Loads = append(f.Loads, l)
-		case types.LC_DYSYMTAB:
-			var hdr types.DysymtabCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_DYSYMTAB: %v", err)
-			}
-			if f.Symtab == nil {
-				return nil, &FormatError{offset, "dynamic symbol table seen before any ordinary symbol table", nil}
-			}
-			if _, err := undefinedSymbols(f.Symtab.Syms, &hdr); err != nil {
-				return nil, &FormatError{offset, err.Error(), nil}
-			}
-			dat, err := saferio.ReadDataAt(f.cr, uint64(hdr.Nindirectsyms)*4, int64(hdr.Indirectsymoff))
-			if err != nil {
-				return nil, fmt.Errorf("failed to read data at Indirectsymoff @ %#x: %w", int64(hdr.Indirectsymoff), err)
-			}
-			x := make([]uint32, hdr.Nindirectsyms)
-			if err := binary.Read(bytes.NewReader(dat), bo, x); err != nil {
-				return nil, fmt.Errorf("failed to read Nindirectsyms: %v", err)
-			}
-			// TODO: parse DylibTableOfContents if Ntoc > 0
-			// TODO: parse DylibModule if Nmodtab > 0
-			// TODO: parse DylibReference if Nextrefsyms > 0
-			// TODO: parse RelocInfo if Nlocrel > 0
-			st := new(Dysymtab)
-			st.LoadBytes = cmddat
-			st.LoadCmd = cmd
-			st.Len = siz
-			st.DysymtabCmd = hdr
-			st.IndirectSyms = x
-			f.Loads = append(f.Loads, st)
-			f.Dysymtab = st
-		case types.LC_LOAD_DYLIB:
-			var hdr types.DylibCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_LOAD_DYLIB: %v", err)
-			}
-			l := new(LoadDylib)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in dynamic library command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			l.Timestamp = hdr.Timestamp
-			l.CurrentVersion = hdr.CurrentVersion
-			l.CompatVersion = hdr.CompatVersion
-			l.setDylibUseFlags(cmddat, bo)
-			f.Loads = append(f.Loads, l)
-		case types.LC_ID_DYLIB:
-			var hdr types.DylibCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_ID_DYLIB: %v", err)
-			}
-			l := new(IDDylib)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in dynamic library ident command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			l.Timestamp = hdr.Timestamp
-			l.CurrentVersion = hdr.CurrentVersion
-			l.CompatVersion = hdr.CompatVersion
-			f.Loads = append(f.Loads, l)
-		case types.LC_LOAD_DYLINKER:
-			var hdr types.DylinkerCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_LOAD_DYLINKER: %v", err)
-			}
-			l := new(LoadDylinker)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in load dylinker command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_ID_DYLINKER:
-			var hdr types.IDDylinkerCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_ID_DYLINKER: %v", err)
-			}
-			l := new(DylinkerID)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in load dylinker command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_PREBOUND_DYLIB:
-			var hdr types.PreboundDylibCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_PREBOUND_DYLIB: %v", err)
-			}
-			l := new(PreboundDylib)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in LC_PREBOUND_DYLIB command", hdr.NameOffset}
-			}
-			l.NumModules = hdr.NumModules
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			l.LinkedModulesOffset = hdr.LinkedModulesOffset
-			modulesStart := uint64(hdr.LinkedModulesOffset)
-			modulesSize := (uint64(hdr.NumModules) + 7) / 8
-			if !preboundDylibRangeValid(modulesStart, modulesSize, 0, uint64(len(cmddat))) {
-				return nil, &FormatError{
-					offset, "invalid linked modules in LC_PREBOUND_DYLIB command",
-					hdr.LinkedModulesOffset,
-				}
-			}
-			l.LinkedModulesBitVector = string(cmddat[modulesStart : modulesStart+modulesSize])
-			if err := l.validateLayout(hdr); err != nil {
-				return nil, &FormatError{offset, err.Error(), nil}
-			}
-			f.Loads = append(f.Loads, l)
-		case types.LC_ROUTINES:
-			var rt types.RoutinesCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &rt); err != nil {
-				return nil, fmt.Errorf("failed to read LC_ROUTINES: %v", err)
-			}
-			l := new(Routines)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.InitAddress = rt.InitAddress
-			l.InitModule = rt.InitModule
-			f.Loads = append(f.Loads, l)
-		case types.LC_SUB_FRAMEWORK:
-			var sf types.SubFrameworkCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &sf); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SUB_FRAMEWORK: %v", err)
-			}
-			l := new(SubFramework)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.FrameworkOffset = sf.FrameworkOffset
-			if sf.FrameworkOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid framework in sub-framework command", sf.FrameworkOffset}
-			}
-			l.Framework = cstring(cmddat[sf.FrameworkOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_SUB_UMBRELLA:
-			var su types.SubUmbrellaCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &su); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SUB_UMBRELLA: %v", err)
-			}
-			l := new(SubUmbrella)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.UmbrellaOffset = su.UmbrellaOffset
-			if su.UmbrellaOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid framework in sub-umbrella command", su.UmbrellaOffset}
-			}
-			l.Umbrella = cstring(cmddat[su.UmbrellaOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_SUB_CLIENT:
-			var sc types.SubClientCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &sc); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SUB_CLIENT: %v", err)
-			}
-			l := new(SubClient)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.ClientOffset = sc.ClientOffset
-			if sc.ClientOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid path in sub client command", sc.ClientOffset}
-			}
-			l.Name = cstring(cmddat[sc.ClientOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_SUB_LIBRARY:
-			var s types.SubLibraryCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &s); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SUB_LIBRARY: %v", err)
-			}
-			l := new(SubLibrary)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.LibraryOffset = s.LibraryOffset
-			if s.LibraryOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid framework in sub-library command", s.LibraryOffset}
-			}
-			l.Library = cstring(cmddat[s.LibraryOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_TWOLEVEL_HINTS:
-			var t types.TwolevelHintsCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &t); err != nil {
-				return nil, fmt.Errorf("failed to read LC_TWOLEVEL_HINTS: %v", err)
-			}
-			l := new(TwolevelHints)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = t.Offset
-			l.Hints = make([]types.TwolevelHint, t.NumHints)
-			if err := binary.Read(b, bo, &l.Hints); err != nil {
-				return nil, fmt.Errorf("failed to read hints data: %v", err)
-			}
-			f.Loads = append(f.Loads, l)
-
-		case types.LC_PREBIND_CKSUM:
-			var p types.PrebindCksumCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &p); err != nil {
-				return nil, fmt.Errorf("failed to read LC_PREBIND_CKSUM: %v", err)
-			}
-			l := new(PrebindCheckSum)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.CheckSum = p.CheckSum
-			f.Loads = append(f.Loads, l)
-		case types.LC_LOAD_WEAK_DYLIB:
-			var hdr types.DylibCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_LOAD_WEAK_DYLIB: %v", err)
-			}
-			l := new(WeakDylib)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in weak dynamic library command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			l.Timestamp = hdr.Timestamp
-			l.CurrentVersion = hdr.CurrentVersion
-			l.CompatVersion = hdr.CompatVersion
-			l.setDylibUseFlags(cmddat, bo)
-			f.Loads = append(f.Loads, l)
-		case types.LC_ROUTINES_64:
-			var r64 types.Routines64Cmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &r64); err != nil {
-				return nil, fmt.Errorf("failed to read LC_ROUTINES_64: %v", err)
-			}
-			l := new(Routines64)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.InitAddress = r64.InitAddress
-			l.InitModule = r64.InitModule
-			f.Loads = append(f.Loads, l)
-		case types.LC_UUID:
-			var u types.UUIDCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &u); err != nil {
-				return nil, fmt.Errorf("failed to read LC_UUID: %v", err)
-			}
-			l := new(UUID)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.UUID = u.UUID
-			f.Loads = append(f.Loads, l)
-		case types.LC_RPATH:
-			var hdr types.RpathCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_RPATH: %v", err)
-			}
-			l := new(Rpath)
-			if hdr.PathOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid path in rpath command", hdr.PathOffset}
-			}
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.PathOffset = hdr.PathOffset
-			if hdr.PathOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid path in rpath command", hdr.PathOffset}
-			}
-			l.Path = cstring(cmddat[hdr.PathOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_CODE_SIGNATURE:
-			var hdr types.CodeSignatureCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_CODE_SIGNATURE: %v", err)
-			}
-
-			l := new(CodeSignature)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = hdr.Offset
-			l.Size = hdr.Size
-			csdat := make([]byte, hdr.Size)
-			if _, err := f.cr.ReadAt(csdat, int64(hdr.Offset)); err != nil {
-				return nil, fmt.Errorf("failed to read CS data at offset=%#x; %v", int64(hdr.Offset), err)
-			}
-			cs, err := codesign.ParseCodeSignature(csdat)
-			if err != nil {
-				return nil, fmt.Errorf("failed to ParseCodeSignature: %v", err)
-			}
-			l.CodeSignature = *cs
-			f.Loads = append(f.Loads, l)
-		case types.LC_SEGMENT_SPLIT_INFO:
-			var hdr types.SegmentSplitInfoCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO: %v", err)
-			}
-			l := new(SplitInfo)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = hdr.Offset
-			l.Size = hdr.Size
-			if l.Size > 0 {
-				ldat := make([]byte, l.Size)
-				if _, err := f.cr.ReadAt(ldat, int64(l.Offset)); err != nil {
-					return nil, fmt.Errorf("failed to read SplitInfo data at offset=%#x; %v", int64(hdr.Offset), err)
-				}
-				fsr := bytes.NewReader(ldat)
-				if err := binary.Read(fsr, bo, &l.Version); err != nil {
-					return nil, fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO Version: %v", err)
-				}
-			}
-			f.Loads = append(f.Loads, l)
-		case types.LC_REEXPORT_DYLIB:
-			var hdr types.ReExportDylibCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_REEXPORT_DYLIB: %v", err)
-			}
-			l := new(ReExportDylib)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in dynamic library command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			l.Timestamp = hdr.Timestamp
-			l.CurrentVersion = hdr.CurrentVersion
-			l.CompatVersion = hdr.CompatVersion
-			l.setDylibUseFlags(cmddat, bo)
-			f.Loads = append(f.Loads, l)
-		case types.LC_LAZY_LOAD_DYLIB:
-			var hdr types.LazyLoadDylibCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_LAZY_LOAD_DYLIB: %v", err)
-			}
-			l := new(LazyLoadDylib)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in load upwardl dylib command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			l.Timestamp = hdr.Timestamp
-			l.CurrentVersion = hdr.CurrentVersion
-			l.CompatVersion = hdr.CompatVersion
-			f.Loads = append(f.Loads, l)
-		case types.LC_ENCRYPTION_INFO:
-			var ei types.EncryptionInfoCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &ei); err != nil {
-				return nil, fmt.Errorf("failed to read LC_ENCRYPTION_INFO: %v", err)
-			}
-
-			l := new(EncryptionInfo)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = ei.Offset
-			l.Size = ei.Size
-			l.CryptID = ei.CryptID
-			f.Loads = append(f.Loads, l)
-		case types.LC_DYLD_INFO:
-			var info types.DyldInfoCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &info); err != nil {
-				return nil, fmt.Errorf("failed to read LC_DYLD_INFO: %v", err)
-			}
-			l := new(DyldInfo)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.RebaseOff = info.RebaseOff
-			l.RebaseSize = info.RebaseSize
-			l.BindOff = info.BindOff
-			l.BindSize = info.BindSize
-			l.WeakBindOff = info.WeakBindOff
-			l.WeakBindSize = info.WeakBindSize
-			l.LazyBindOff = info.LazyBindOff
-			l.LazyBindSize = info.LazyBindSize
-			l.ExportOff = info.ExportOff
-			l.ExportSize = info.ExportSize
-			f.Loads = append(f.Loads, l)
-		case types.LC_DYLD_INFO_ONLY:
-			var info types.DyldInfoOnlyCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &info); err != nil {
-				return nil, fmt.Errorf("failed to read LC_DYLD_INFO_ONLY: %v", err)
-			}
-			l := new(DyldInfoOnly)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.RebaseOff = info.RebaseOff
-			l.RebaseSize = info.RebaseSize
-			l.BindOff = info.BindOff
-			l.BindSize = info.BindSize
-			l.WeakBindOff = info.WeakBindOff
-			l.WeakBindSize = info.WeakBindSize
-			l.LazyBindOff = info.LazyBindOff
-			l.LazyBindSize = info.LazyBindSize
-			l.ExportOff = info.ExportOff
-			l.ExportSize = info.ExportSize
-			f.Loads = append(f.Loads, l)
-		case types.LC_LOAD_UPWARD_DYLIB:
-			var hdr types.LoadUpwardDylibCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_LOAD_UPWARD_DYLIB: %v", err)
-			}
-			l := new(UpwardDylib)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in load upward dylib command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			l.Timestamp = hdr.Timestamp
-			l.CurrentVersion = hdr.CurrentVersion
-			l.CompatVersion = hdr.CompatVersion
-			l.setDylibUseFlags(cmddat, bo)
-			f.Loads = append(f.Loads, l)
-		case types.LC_VERSION_MIN_MACOSX:
-			var verMin types.VersionMinMacOSCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &verMin); err != nil {
-				return nil, fmt.Errorf("failed to read LC_VERSION_MIN_MACOSX: %v", err)
-			}
-			l := new(VersionMinMacOSX)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Version = verMin.Version
-			l.Sdk = verMin.Sdk
-			f.Loads = append(f.Loads, l)
-		case types.LC_VERSION_MIN_IPHONEOS:
-			var verMin types.VersionMinIPhoneOSCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &verMin); err != nil {
-				return nil, fmt.Errorf("failed to read LC_VERSION_MIN_IPHONEOS: %v", err)
-			}
-			l := new(VersionMiniPhoneOS)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Version = verMin.Version
-			l.Sdk = verMin.Sdk
-			f.Loads = append(f.Loads, l)
-		case types.LC_FUNCTION_STARTS:
-			var led types.LinkEditDataCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_FUNCTION_STARTS: %v", err)
-			}
-
-			l := new(FunctionStarts)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_DYLD_ENVIRONMENT:
-			var hdr types.DyldEnvironmentCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_DYLD_ENVIRONMENT: %v", err)
-			}
-			l := new(DyldEnvironment)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.NameOffset = hdr.NameOffset
-			if hdr.NameOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in dyld environment command", hdr.NameOffset}
-			}
-			l.Name = cstring(cmddat[hdr.NameOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_MAIN:
-			var hdr types.EntryPointCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_MAIN: %v", err)
-			}
-			l := new(EntryPoint)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.EntryOffset = hdr.EntryOffset
-			l.StackSize = hdr.StackSize
-			f.Loads = append(f.Loads, l)
-		case types.LC_DATA_IN_CODE:
-			var led types.LinkEditDataCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_DATA_IN_CODE: %v", err)
-			}
-			l := new(DataInCode)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			ldat := make([]byte, l.Size)
-			if _, err := f.cr.ReadAt(ldat, int64(l.Offset)); err != nil {
-				return nil, fmt.Errorf("failed to read DataInCode data at offset=%#x; %v", int64(led.Offset), err)
-			}
-			l.Entries = make([]types.DataInCodeEntry, len(ldat)/binary.Size(types.DataInCodeEntry{}))
-			if err := binary.Read(bytes.NewReader(ldat), bo, &l.Entries); err != nil {
-				return nil, fmt.Errorf("failed to read LC_DATA_IN_CODE entries: %v", err)
-			}
-			f.Loads = append(f.Loads, l)
-		case types.LC_SOURCE_VERSION:
-			var sv types.SourceVersionCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &sv); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SOURCE_VERSION: %v", err)
-			}
-			l := new(SourceVersion)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Version = sv.Version
-			f.Loads = append(f.Loads, l)
-		case types.LC_DYLIB_CODE_SIGN_DRS:
-			var led types.LinkEditDataCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_DYLIB_CODE_SIGN_DRS: %v", err)
-			}
-
-			l := new(DylibCodeSignDrs)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_ENCRYPTION_INFO_64:
-			var ei types.EncryptionInfo64Cmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &ei); err != nil {
-				return nil, fmt.Errorf("failed to read LC_ENCRYPTION_INFO_64: %v", err)
-			}
-			l := new(EncryptionInfo64)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = ei.Offset
-			l.Size = ei.Size
-			l.CryptID = ei.CryptID
-			f.Loads = append(f.Loads, l)
-		case types.LC_LINKER_OPTION:
-			var lo types.LinkerOptionCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &lo); err != nil {
-				return nil, fmt.Errorf("failed to read LC_LINKER_OPTION: %v", err)
-			}
-			l := new(LinkerOption)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Count = lo.Count
-			data := cmddat[binary.Size(lo):]
-			for i := uint32(0); i < lo.Count; i++ {
-				end := bytes.IndexByte(data, 0)
-				if end < 0 {
-					return nil, &FormatError{offset, "unterminated option in LC_LINKER_OPTION command", i}
-				}
-				l.Options = append(l.Options, string(data[:end]))
-				data = data[end+1:]
-			}
-			f.Loads = append(f.Loads, l)
-		case types.LC_LINKER_OPTIMIZATION_HINT:
-			var led types.LinkEditDataCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_LINKER_OPTIMIZATION_HINT: %v", err)
-			}
-
-			l := new(LinkerOptimizationHint)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_VERSION_MIN_TVOS:
-			var verMin types.VersionMinMacOSCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &verMin); err != nil {
-				return nil, fmt.Errorf("failed to read LC_VERSION_MIN_TVOS: %v", err)
-			}
-			l := new(VersionMinTvOS)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Version = verMin.Version
-			l.Sdk = verMin.Sdk
-			f.Loads = append(f.Loads, l)
-		case types.LC_VERSION_MIN_WATCHOS:
-			var verMin types.VersionMinWatchOSCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &verMin); err != nil {
-				return nil, fmt.Errorf("failed to read LC_VERSION_MIN_WATCHOS: %v", err)
-			}
-			l := new(VersionMinWatchOS)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Version = verMin.Version
-			l.Sdk = verMin.Sdk
-			f.Loads = append(f.Loads, l)
-		case types.LC_NOTE:
-			var n types.NoteCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &n); err != nil {
-				return nil, fmt.Errorf("failed to read LC_NOTE: %v", err)
-			}
-			l := new(Note)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.DataOwner = n.DataOwner
-			l.Offset = n.Offset
-			l.Size = n.Size
-			l.bo = bo
-			l.Data = make([]byte, l.Size)
-			if _, err := f.cr.ReadAt(l.Data, int64(l.Offset)); err != nil {
-				return nil, fmt.Errorf("failed to read Note data at offset=%#x; %v", int64(l.Offset), err)
-			}
-			f.Loads = append(f.Loads, l)
-		case types.LC_BUILD_VERSION:
-			var build types.BuildVersionCmd
-			var buildTool types.BuildVersionTool
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &build); err != nil {
-				return nil, fmt.Errorf("failed to read LC_BUILD_VERSION: %v", err)
-			}
-			l := new(BuildVersion)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Platform = build.Platform
-			l.Minos = build.Minos
-			l.Sdk = build.Sdk
-			l.NumTools = build.NumTools
-			for i := uint32(0); i < build.NumTools; i++ {
-				if err := binary.Read(b, bo, &buildTool); err != nil {
-					return nil, fmt.Errorf("failed to read LC_BUILD_VERSION buildTool: %v", err)
-				}
-				l.Tools = append(l.Tools, types.BuildVersionTool{
-					Tool:    buildTool.Tool,
-					Version: buildTool.Version,
-				})
-			}
-			f.Loads = append(f.Loads, l)
-		case types.LC_DYLD_EXPORTS_TRIE:
-			var led types.LinkEditDataCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_DYLD_EXPORTS_TRIE: %v", err)
-			}
-
-			l := new(DyldExportsTrie)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_DYLD_CHAINED_FIXUPS:
-			var led types.DyldChainedFixupsCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_DYLD_CHAINED_FIXUPS: %v", err)
-			}
-
-			l := new(DyldChainedFixups)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_FILESET_ENTRY:
-			var hdr types.FilesetEntryCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_FILESET_ENTRY: %v", err)
-			}
-			l := new(FilesetEntry)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Addr = hdr.Addr
-			l.FileOffset = hdr.FileOffset
-			l.EntryIdOffset = hdr.EntryIdOffset
-			if hdr.EntryIdOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid name in load fileset entry command", hdr.EntryIdOffset}
-			}
-			l.EntryID = cstring(cmddat[hdr.EntryIdOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_ATOM_INFO:
-			var led types.LinkEditDataCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_ATOM_INFO: %v", err)
-			}
-			l := new(AtomInfo)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_FUNCTION_VARIANTS:
-			var led types.LinkEditDataCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_FUNCTION_VARIANTS: %v", err)
-			}
-			l := new(FunctionVariants)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_FUNCTION_VARIANT_FIXUPS:
-			var led types.LinkEditDataCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_FUNCTION_VARIANT_FIXUPS: %v", err)
-			}
-			l := new(FunctionVariantFixups)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_TARGET_TRIPLE:
-			var hdr types.TargetTripleCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &hdr); err != nil {
-				return nil, fmt.Errorf("failed to read LC_TARGET_TRIPLE: %v", err)
-			}
-			l := new(TargetTriple)
-			if hdr.TargetOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid target in target triple command", hdr.TargetOffset}
-			}
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.TargetOffset = hdr.TargetOffset
-			if hdr.TargetOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid target in target triple command", hdr.TargetOffset}
-			}
-			l.Target = cstring(cmddat[hdr.TargetOffset:])
-			f.Loads = append(f.Loads, l)
-		case types.LC_LAZY_LOAD_DYLIB_INFO:
-			var led types.LinkEditDataCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_LAZY_LOAD_DYLIB_INFO: %v", err)
-			}
-			l := new(LazyLoadDylibInfo)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_SEP_CACHE_SLIDE:
-			var led types.LinkEditDataCmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SEP_CACHE_SLIDE: %v", err)
-			}
-			l := new(SepCacheSlide)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_SEP_UNKNOWN_2:
-			var led types.SepUnknown2Cmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SEP_UNKNOWN_2: %v", err)
-			}
-			l := new(SepUnknown2)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
-		case types.LC_SEP_UNKNOWN_3:
-			var led types.SepUnknown3Cmd
-			b := bytes.NewReader(cmddat)
-			if err := binary.Read(b, bo, &led); err != nil {
-				return nil, fmt.Errorf("failed to read LC_SEP_SYMSEG: %v", err)
-			}
-			l := new(SepUnknown3)
-			l.LoadBytes = cmddat
-			l.LoadCmd = cmd
-			l.Len = siz
-			l.Offset = led.Offset
-			l.Size = led.Size
-			f.Loads = append(f.Loads, l)
+		if !config.wantsLoad(cmd) {
+			d.excludeLoad()
+		} else if err := d.addLoad(); err != nil {
+			return err
 		}
-		if s != nil {
-			if int64(s.Offset) < 0 {
-				return nil, &FormatError{offset, "invalid section offset", s.Offset}
-			}
-			if int64(s.Filesz) < 0 {
-				return nil, &FormatError{offset, "invalid section file size", s.Filesz}
-			}
-			s.sr = io.NewSectionReader(r, int64(s.Offset), int64(s.Filesz))
-			s.ReaderAt = f.sr
+		dat = dat[siz:]
+	}
+	return nil
+}
+
+// loadHeader decodes the uint32 command and length with which each load command
+// begins. dat has the load commands from offset on.
+func (f *File) loadHeader(dat []byte, offset int64) (types.LoadCmd, uint32, error) {
+	if len(dat) < 8 {
+		return 0, 0, &FormatError{offset, "command block too small", nil}
+	}
+	cmd, siz := types.LoadCmd(f.ByteOrder.Uint32(dat[0:4])), f.ByteOrder.Uint32(dat[4:8])
+	if siz < 8 || siz > uint32(len(dat)) {
+		return 0, 0, &FormatError{offset, "invalid command block size", nil}
+	}
+	return cmd, siz, nil
+}
+
+func (config *FileConfig) wantsLoad(cmd types.LoadCmd) bool {
+	if len(config.LoadIncluding) > 0 && !loadInSlice(cmd, config.LoadIncluding) {
+		return false
+	}
+	return !loadInSlice(cmd, config.LoadExcluding)
+}
+
+// loadDecoder decodes one load command.
+type loadDecoder struct {
+	f                 *File
+	r                 io.ReaderAt
+	stringTableLookup func(int64, uint64) (func(uint64) string, error)
+	cmd               types.LoadCmd
+	data              LoadBytes
+	offset            int64 // where the command ends, for FormatErrors
+}
+
+var loadDecoders = map[types.LoadCmd]func(*loadDecoder) (Load, error){
+	types.LC_SEGMENT:    (*loadDecoder).segment32,
+	types.LC_SEGMENT_64: (*loadDecoder).segment64,
+	types.LC_SYMTAB:     (*loadDecoder).symtab,
+	types.LC_DYSYMTAB:   (*loadDecoder).dysymtab,
+	types.LC_THREAD:     (*loadDecoder).thread,
+	types.LC_UNIXTHREAD: (*loadDecoder).unixThread,
+	types.LC_LOADFVMLIB: (*loadDecoder).loadFvmlib,
+	types.LC_IDFVMLIB:   (*loadDecoder).idFvmlib,
+	types.LC_IDENT:      (*loadDecoder).ident,
+	types.LC_FVMFILE:    (*loadDecoder).fvmFile,
+
+	types.LC_PREBOUND_DYLIB:     (*loadDecoder).preboundDylib,
+	types.LC_TWOLEVEL_HINTS:     (*loadDecoder).twolevelHints,
+	types.LC_CODE_SIGNATURE:     (*loadDecoder).codeSignature,
+	types.LC_SEGMENT_SPLIT_INFO: (*loadDecoder).splitInfo,
+	types.LC_DATA_IN_CODE:       (*loadDecoder).dataInCode,
+	types.LC_LINKER_OPTION:      (*loadDecoder).linkerOption,
+	types.LC_NOTE:               (*loadDecoder).note,
+	types.LC_BUILD_VERSION:      (*loadDecoder).buildVersion,
+	types.LC_FILESET_ENTRY:      (*loadDecoder).filesetEntry,
+
+	types.LC_SYMSEG: fixedLoad(func(b LoadBytes, c types.SymsegCmd) Load {
+		return &SymSeg{b, c}
+	}),
+	types.LC_PREPAGE: fixedLoad(func(b LoadBytes, c types.PrePageCmd) Load {
+		return &Prepage{b, c}
+	}),
+	types.LC_PREBIND_CKSUM: fixedLoad(func(b LoadBytes, c types.PrebindCksumCmd) Load {
+		return &PrebindCheckSum{b, c}
+	}),
+	types.LC_UUID: fixedLoad(func(b LoadBytes, c types.UUIDCmd) Load {
+		return &UUID{b, c}
+	}),
+	types.LC_MAIN: fixedLoad(func(b LoadBytes, c types.EntryPointCmd) Load {
+		return &EntryPoint{b, c}
+	}),
+	types.LC_SOURCE_VERSION: fixedLoad(func(b LoadBytes, c types.SourceVersionCmd) Load {
+		return &SourceVersion{b, c}
+	}),
+	types.LC_ENCRYPTION_INFO: fixedLoad(func(b LoadBytes, c types.EncryptionInfoCmd) Load {
+		return &EncryptionInfo{b, c}
+	}),
+	types.LC_ENCRYPTION_INFO_64: fixedLoad(func(b LoadBytes, c types.EncryptionInfo64Cmd) Load {
+		return &EncryptionInfo64{b, c}
+	}),
+	types.LC_ROUTINES: fixedLoad(func(b LoadBytes, c types.RoutinesCmd) Load {
+		return &Routines{b, c}
+	}),
+	types.LC_ROUTINES_64: fixedLoad(func(b LoadBytes, c types.Routines64Cmd) Load {
+		return &Routines64{b, c}
+	}),
+	types.LC_SEP_CACHE_SLIDE: fixedLoad(func(b LoadBytes, c types.SepCacheSlideCmd) Load {
+		return &SepCacheSlide{b, c}
+	}),
+	types.LC_DYLD_INFO: fixedLoad(func(b LoadBytes, c types.DyldInfoCmd) Load {
+		return &DyldInfo{b, c}
+	}),
+	types.LC_DYLD_INFO_ONLY: fixedLoad(func(b LoadBytes, c types.DyldInfoCmd) Load {
+		return &DyldInfoOnly{DyldInfo{b, c}}
+	}),
+
+	types.LC_VERSION_MIN_MACOSX: versionMin(func(v VersionMin) Load {
+		return &VersionMinMacOSX{v}
+	}),
+	types.LC_VERSION_MIN_IPHONEOS: versionMin(func(v VersionMin) Load {
+		return &VersionMiniPhoneOS{v}
+	}),
+	types.LC_VERSION_MIN_TVOS: versionMin(func(v VersionMin) Load {
+		return &VersionMinTvOS{v}
+	}),
+	types.LC_VERSION_MIN_WATCHOS: versionMin(func(v VersionMin) Load {
+		return &VersionMinWatchOS{v}
+	}),
+
+	types.LC_FUNCTION_STARTS: linkEditData(func(l LinkEditData) Load {
+		return &FunctionStarts{l}
+	}),
+	types.LC_DYLIB_CODE_SIGN_DRS: linkEditData(func(l LinkEditData) Load {
+		return &DylibCodeSignDrs{l}
+	}),
+	types.LC_LINKER_OPTIMIZATION_HINT: linkEditData(func(l LinkEditData) Load {
+		return &LinkerOptimizationHint{l}
+	}),
+	types.LC_DYLD_EXPORTS_TRIE: linkEditData(func(l LinkEditData) Load {
+		return &DyldExportsTrie{l}
+	}),
+	types.LC_DYLD_CHAINED_FIXUPS: linkEditData(func(l LinkEditData) Load {
+		return &DyldChainedFixups{l}
+	}),
+	types.LC_ATOM_INFO: linkEditData(func(l LinkEditData) Load {
+		return &AtomInfo{l}
+	}),
+	types.LC_FUNCTION_VARIANTS: linkEditData(func(l LinkEditData) Load {
+		return &FunctionVariants{LinkEditData: l}
+	}),
+	types.LC_FUNCTION_VARIANT_FIXUPS: linkEditData(func(l LinkEditData) Load {
+		return &FunctionVariantFixups{LinkEditData: l}
+	}),
+	types.LC_LAZY_LOAD_DYLIB_INFO: linkEditData(func(l LinkEditData) Load {
+		return &LazyLoadDylibInfo{LinkEditData: l}
+	}),
+	types.LC_SEP_UNKNOWN_2: linkEditData(func(l LinkEditData) Load {
+		return &SepUnknown2{l}
+	}),
+	types.LC_SEP_UNKNOWN_3: linkEditData(func(l LinkEditData) Load {
+		return &SepUnknown3{l}
+	}),
+
+	types.LC_LOAD_DYLIB: usedDylib("invalid name in dynamic library command",
+		func(d Dylib) Load { return &LoadDylib{d} }),
+	types.LC_LOAD_WEAK_DYLIB: usedDylib("invalid name in weak dynamic library command",
+		func(d Dylib) Load { return &WeakDylib{d} }),
+	types.LC_REEXPORT_DYLIB: usedDylib("invalid name in dynamic library command",
+		func(d Dylib) Load { return &ReExportDylib{d} }),
+	types.LC_LOAD_UPWARD_DYLIB: usedDylib("invalid name in load upward dylib command",
+		func(d Dylib) Load { return &UpwardDylib{d} }),
+	types.LC_ID_DYLIB: dylib("invalid name in dynamic library ident command",
+		func(d Dylib) Load { return &IDDylib{d} }),
+	types.LC_LAZY_LOAD_DYLIB: dylib("invalid name in lazy load dylib command",
+		func(d Dylib) Load { return &LazyLoadDylib{d} }),
+
+	types.LC_LOAD_DYLINKER: dylinker("invalid name in load dylinker command",
+		func(d Dylinker) Load { return &LoadDylinker{d} }),
+	types.LC_ID_DYLINKER: dylinker("invalid name in load dylinker command",
+		func(d Dylinker) Load { return &DylinkerID{d} }),
+	types.LC_DYLD_ENVIRONMENT: dylinker("invalid name in dyld environment command",
+		func(d Dylinker) Load { return &DyldEnvironment{d} }),
+
+	types.LC_SUB_FRAMEWORK: stringLoad("invalid framework in sub-framework command",
+		func(b LoadBytes, c types.SubFrameworkCmd) (Load, uint32, *string) {
+			l := &SubFramework{LoadBytes: b, SubFrameworkCmd: c}
+			return l, c.FrameworkOffset, &l.Framework
+		}),
+	types.LC_SUB_UMBRELLA: stringLoad("invalid framework in sub-umbrella command",
+		func(b LoadBytes, c types.SubUmbrellaCmd) (Load, uint32, *string) {
+			l := &SubUmbrella{LoadBytes: b, SubUmbrellaCmd: c}
+			return l, c.UmbrellaOffset, &l.Umbrella
+		}),
+	types.LC_SUB_CLIENT: stringLoad("invalid path in sub client command",
+		func(b LoadBytes, c types.SubClientCmd) (Load, uint32, *string) {
+			l := &SubClient{LoadBytes: b, SubClientCmd: c}
+			return l, c.ClientOffset, &l.Name
+		}),
+	types.LC_SUB_LIBRARY: stringLoad("invalid framework in sub-library command",
+		func(b LoadBytes, c types.SubLibraryCmd) (Load, uint32, *string) {
+			l := &SubLibrary{LoadBytes: b, SubLibraryCmd: c}
+			return l, c.LibraryOffset, &l.Library
+		}),
+	types.LC_RPATH: stringLoad("invalid path in rpath command",
+		func(b LoadBytes, c types.RpathCmd) (Load, uint32, *string) {
+			l := &Rpath{LoadBytes: b, RpathCmd: c}
+			return l, c.PathOffset, &l.Path
+		}),
+	types.LC_TARGET_TRIPLE: stringLoad("invalid target in target triple command",
+		func(b LoadBytes, c types.TargetTripleCmd) (Load, uint32, *string) {
+			l := &TargetTriple{LoadBytes: b, TargetTripleCmd: c}
+			return l, c.TargetOffset, &l.Target
+		}),
+}
+
+func (d *loadDecoder) addLoad() error {
+	load, err := d.decode()
+	if err != nil {
+		return err
+	}
+	d.f.Loads = append(d.f.Loads, load)
+	if s, ok := load.(*Segment); ok {
+		d.f.allSegments = append(d.f.allSegments, s)
+	}
+	return nil
+}
+
+// excludeLoad keeps the extent of a segment that FileConfig leaves out, because
+// chained fixups refer to segments by index and must stay inside them.
+func (d *loadDecoder) excludeLoad() {
+	if d.cmd != types.LC_SEGMENT && d.cmd != types.LC_SEGMENT_64 {
+		return
+	}
+	d.f.allSegments = append(d.f.allSegments, &Segment{SegmentHeader: d.segmentExtent()})
+	d.f.segmentsExcluded = true
+}
+
+// segmentExtent decodes only the extent of a segment command. An excluded command
+// may be malformed, so an invalid extent is not an error. It is empty instead, and
+// no fixup fits in it.
+func (d *loadDecoder) segmentExtent() SegmentHeader {
+	var extent SegmentHeader
+	var err error
+	if d.cmd == types.LC_SEGMENT {
+		var seg types.Segment32
+		_, err = d.readCmd(&seg)
+		extent.Offset, extent.Filesz = uint64(seg.Offset), uint64(seg.Filesz)
+		extent.Memsz = uint64(seg.Memsz)
+	} else {
+		var seg types.Segment64
+		_, err = d.readCmd(&seg)
+		extent.Offset, extent.Filesz, extent.Memsz = seg.Offset, seg.Filesz, seg.Memsz
+	}
+	if err != nil || int64(extent.Offset) < 0 || int64(extent.Filesz) < 0 {
+		return SegmentHeader{}
+	}
+	return extent
+}
+
+func (d *loadDecoder) decode() (Load, error) {
+	if decode, ok := loadDecoders[d.cmd]; ok {
+		return decode(d)
+	}
+	log.Printf("found NEW load command: %s (please let the author know via "+
+		"https://github.com/blacktop/go-macho/issues)", d.cmd)
+	return LoadCmdBytes{d.cmd, d.data}, nil
+}
+
+// readCmd decodes the fixed part of the load command into cmd, and returns a
+// reader of the rest.
+func (d *loadDecoder) readCmd(cmd any) (*bytes.Reader, error) {
+	b := bytes.NewReader(d.data)
+	if err := binary.Read(b, d.f.ByteOrder, cmd); err != nil {
+		return nil, fmt.Errorf("failed to read %s: %v", d.cmd, err)
+	}
+	return b, nil
+}
+
+// stringAt returns the string at offset in the load command.
+func (d *loadDecoder) stringAt(offset uint32, invalid string) (string, error) {
+	if offset >= uint32(len(d.data)) {
+		return "", &FormatError{d.offset, invalid, offset}
+	}
+	return cstring(d.data[offset:]), nil
+}
+
+// fixedLoad decodes a load command that is only a Cmd.
+func fixedLoad[Cmd any](load func(LoadBytes, Cmd) Load) func(*loadDecoder) (Load, error) {
+	return func(d *loadDecoder) (Load, error) {
+		var cmd Cmd
+		if _, err := d.readCmd(&cmd); err != nil {
+			return nil, err
+		}
+		return load(d.data, cmd), nil
+	}
+}
+
+// stringLoad decodes a load command that is a Cmd and one string. load returns
+// the string's offset and where to store it.
+func stringLoad[Cmd any](
+	invalid string, load func(LoadBytes, Cmd) (Load, uint32, *string),
+) func(*loadDecoder) (Load, error) {
+	return func(d *loadDecoder) (Load, error) {
+		var cmd Cmd
+		if _, err := d.readCmd(&cmd); err != nil {
+			return nil, err
+		}
+		l, offset, str := load(d.data, cmd)
+		var err error
+		if *str, err = d.stringAt(offset, invalid); err != nil {
+			return nil, err
+		}
+		return l, nil
+	}
+}
+
+func linkEditData(load func(LinkEditData) Load) func(*loadDecoder) (Load, error) {
+	return fixedLoad(func(b LoadBytes, cmd types.LinkEditDataCmd) Load {
+		return load(LinkEditData{b, cmd})
+	})
+}
+
+func versionMin(load func(VersionMin) Load) func(*loadDecoder) (Load, error) {
+	return fixedLoad(func(b LoadBytes, cmd types.VersionMinCmd) Load {
+		return load(VersionMin{b, cmd})
+	})
+}
+
+func dylinker(invalid string, load func(Dylinker) Load) func(*loadDecoder) (Load, error) {
+	return func(d *loadDecoder) (Load, error) {
+		l := Dylinker{LoadBytes: d.data}
+		if _, err := d.readCmd(&l.DylinkerCmd); err != nil {
+			return nil, err
+		}
+		var err error
+		if l.Name, err = d.stringAt(l.NameOffset, invalid); err != nil {
+			return nil, err
+		}
+		return load(l), nil
+	}
+}
+
+func dylib(invalid string, load func(Dylib) Load) func(*loadDecoder) (Load, error) {
+	return func(d *loadDecoder) (Load, error) {
+		l, err := d.dylib(invalid)
+		if err != nil {
+			return nil, err
+		}
+		return load(l), nil
+	}
+}
+
+// usedDylib decodes a dylib_command that can also be a dylib_use_command.
+func usedDylib(invalid string, load func(Dylib) Load) func(*loadDecoder) (Load, error) {
+	return func(d *loadDecoder) (Load, error) {
+		l, err := d.dylib(invalid)
+		if err != nil {
+			return nil, err
+		}
+		l.setDylibUseFlags(d.data, d.f.ByteOrder)
+		return load(l), nil
+	}
+}
+
+func (d *loadDecoder) dylib(invalid string) (Dylib, error) {
+	l := Dylib{LoadBytes: d.data}
+	if _, err := d.readCmd(&l.DylibCmd); err != nil {
+		return l, err
+	}
+	var err error
+	l.Name, err = d.stringAt(l.NameOffset, invalid)
+	return l, err
+}
+
+func (d *loadDecoder) segment32() (Load, error) {
+	var seg types.Segment32
+	b, err := d.readCmd(&seg)
+	if err != nil {
+		return nil, err
+	}
+	s := &Segment{LoadBytes: d.data, SegmentHeader: SegmentHeader{
+		LoadCmd: d.cmd, Len: seg.Len, Name: cstring(seg.Name[0:]),
+		Addr: uint64(seg.Addr), Memsz: uint64(seg.Memsz),
+		Offset: uint64(seg.Offset), Filesz: uint64(seg.Filesz),
+		Maxprot: seg.Maxprot, Prot: seg.Prot, Nsect: seg.Nsect, Flag: seg.Flag,
+		Firstsect: uint32(len(d.f.Sections)),
+	}}
+	for i := uint32(0); i < s.Nsect; i++ {
+		var sh types.Section32
+		if err := binary.Read(b, d.f.ByteOrder, &sh); err != nil {
+			return nil, fmt.Errorf("failed to read Section32: %v", err)
+		}
+		if err := d.addSection(s, &types.Section{SectionHeader: types.SectionHeader{
+			Type: 32, Name: cstring(sh.Name[0:]), Seg: cstring(sh.Seg[0:]),
+			Addr: uint64(sh.Addr), Size: uint64(sh.Size), Offset: sh.Offset, Align: sh.Align,
+			Reloff: sh.Reloff, Nreloc: sh.Nreloc, Flags: sh.Flags,
+			Reserved1: sh.Reserve1, Reserved2: sh.Reserve2,
+		}}); err != nil {
+			return nil, fmt.Errorf("failed to pushSection32: %v", err)
 		}
 	}
+	return d.segment(s)
+}
 
-	return f, nil
+func (d *loadDecoder) segment64() (Load, error) {
+	var seg types.Segment64
+	b, err := d.readCmd(&seg)
+	if err != nil {
+		return nil, err
+	}
+	s := &Segment{LoadBytes: d.data, SegmentHeader: SegmentHeader{
+		LoadCmd: d.cmd, Len: seg.Len, Name: cstring(seg.Name[0:]),
+		Addr: seg.Addr, Memsz: seg.Memsz, Offset: seg.Offset, Filesz: seg.Filesz,
+		Maxprot: seg.Maxprot, Prot: seg.Prot, Nsect: seg.Nsect, Flag: seg.Flag,
+		Firstsect: uint32(len(d.f.Sections)),
+	}}
+	for i := uint32(0); i < s.Nsect; i++ {
+		var sh types.Section64
+		if err := binary.Read(b, d.f.ByteOrder, &sh); err != nil {
+			return nil, fmt.Errorf("failed to read Section64: %v", err)
+		}
+		if err := d.addSection(s, &types.Section{SectionHeader: types.SectionHeader{
+			Type: 64, Name: cstring(sh.Name[0:]), Seg: cstring(sh.Seg[0:]),
+			Addr: sh.Addr, Size: sh.Size, Offset: sh.Offset, Align: sh.Align,
+			Reloff: sh.Reloff, Nreloc: sh.Nreloc, Flags: sh.Flags,
+			Reserved1: sh.Reserve1, Reserved2: sh.Reserve2, Reserved3: sh.Reserve3,
+		}}); err != nil {
+			return nil, fmt.Errorf("failed to pushSection64: %v", err)
+		}
+	}
+	return d.segment(s)
+}
+
+func (d *loadDecoder) addSection(s *Segment, sh *types.Section) error {
+	cr := d.f.cr
+	sh.SetReaders(cr, io.NewSectionReader(&addrReaderAt{cr, sh.Addr}, 0, int64(sh.Size)))
+	if err := d.f.pushSection(sh, cr); err != nil {
+		return err
+	}
+	s.sections = append(s.sections, sh)
+	return nil
+}
+
+func (d *loadDecoder) segment(s *Segment) (Load, error) {
+	if int64(s.Offset) < 0 {
+		return nil, &FormatError{d.offset, "invalid section offset", s.Offset}
+	}
+	if int64(s.Filesz) < 0 {
+		return nil, &FormatError{d.offset, "invalid section file size", s.Filesz}
+	}
+	s.sr = io.NewSectionReader(d.r, int64(s.Offset), int64(s.Filesz))
+	s.ReaderAt = d.f.sr
+	return s, nil
+}
+
+func (d *loadDecoder) symtab() (Load, error) {
+	var hdr types.SymtabCmd
+	if _, err := d.readCmd(&hdr); err != nil {
+		return nil, err
+	}
+	nameAt, err := d.symbolNames(&hdr)
+	if err != nil {
+		return nil, err
+	}
+	symsz := uint64(12)
+	if d.f.Magic == types.Magic64 {
+		symsz = 16
+	}
+	symdat, err := saferio.ReadDataAt(d.f.cr, uint64(hdr.Nsyms)*symsz, int64(hdr.Symoff))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read data at Symoff=%#x; %v", hdr.Symoff, err)
+	}
+	st, err := d.f.parseSymtab(symdat, nameAt, d.data, &hdr, d.offset)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read parseSymtab: %w", err)
+	}
+	st.LoadBytes = d.data
+	st.LoadCmd = d.cmd
+	d.f.Symtab = st
+	return st, nil
+}
+
+// symbolNames returns the function that parseSymtab gets the names from.
+func (d *loadDecoder) symbolNames(hdr *types.SymtabCmd) (func(uint64) string, error) {
+	if d.stringTableLookup != nil {
+		nameAt, err := d.stringTableLookup(int64(hdr.Stroff), uint64(hdr.Strsize))
+		if err != nil {
+			return nil, fmt.Errorf("failed to look up string table at Stroff=%#x; %w",
+				hdr.Stroff, err)
+		}
+		if nameAt != nil {
+			return nameAt, nil
+		}
+	}
+	// no lookup configured, or it declined this table
+	strtab, err := saferio.ReadDataAt(d.f.cr, uint64(hdr.Strsize), int64(hdr.Stroff))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read data at Stroff=%#x; %v", hdr.Stroff, err)
+	}
+	return func(off uint64) string { return cstring(strtab[off:]) }, nil
+}
+
+// TODO: parse DylibTableOfContents if Ntoc > 0
+// TODO: parse DylibModule if Nmodtab > 0
+// TODO: parse DylibReference if Nextrefsyms > 0
+// TODO: parse RelocInfo if Nlocrel > 0
+func (d *loadDecoder) dysymtab() (Load, error) {
+	st := &Dysymtab{LoadBytes: d.data}
+	if _, err := d.readCmd(&st.DysymtabCmd); err != nil {
+		return nil, err
+	}
+	if d.f.Symtab == nil {
+		return nil, &FormatError{d.offset,
+			"dynamic symbol table seen before any ordinary symbol table", nil}
+	}
+	if _, err := undefinedSymbols(d.f.Symtab.Syms, &st.DysymtabCmd); err != nil {
+		return nil, &FormatError{d.offset, err.Error(), nil}
+	}
+	dat, err := saferio.ReadDataAt(d.f.cr, uint64(st.Nindirectsyms)*4, int64(st.Indirectsymoff))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read data at Indirectsymoff @ %#x: %w",
+			st.Indirectsymoff, err)
+	}
+	st.IndirectSyms = make([]uint32, st.Nindirectsyms)
+	if err := binary.Read(bytes.NewReader(dat), d.f.ByteOrder, st.IndirectSyms); err != nil {
+		return nil, fmt.Errorf("failed to read Nindirectsyms: %v", err)
+	}
+	d.f.Dysymtab = st
+	return st, nil
+}
+
+func (d *loadDecoder) thread() (Load, error) {
+	l, err := d.threadStates()
+	if err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+func (d *loadDecoder) unixThread() (Load, error) {
+	l, err := d.threadStates()
+	if err != nil {
+		return nil, err
+	}
+	return &UnixThread{*l}, nil
+}
+
+func (d *loadDecoder) threadStates() (*Thread, error) {
+	l := &Thread{LoadBytes: d.data, bo: d.f.ByteOrder}
+	b, err := d.readCmd(&l.ThreadCmd)
+	if err != nil {
+		return nil, err
+	}
+	l.IsArm = d.f.isArm() || d.f.isArm64() || d.f.isArm64e()
+	for b.Len() > 0 {
+		thread, err := d.threadState(b)
+		if err != nil {
+			return nil, err
+		}
+		l.Threads = append(l.Threads, thread)
+	}
+	return l, nil
+}
+
+func (d *loadDecoder) threadState(b *bytes.Reader) (types.ThreadState, error) {
+	var thread types.ThreadState
+	if err := binary.Read(b, d.f.ByteOrder, &thread.Flavor); err != nil {
+		return thread, fmt.Errorf("failed to read %s flavor: %v", d.cmd, err)
+	}
+	if err := binary.Read(b, d.f.ByteOrder, &thread.Count); err != nil {
+		return thread, fmt.Errorf("failed to read %s count: %v", d.cmd, err)
+	}
+	size := uint64(thread.Count) * 4
+	if size > uint64(b.Len()) {
+		return thread, fmt.Errorf("failed to read %s state struct data: "+
+			"%d words take %d bytes but the command has %d left",
+			d.cmd, thread.Count, size, b.Len())
+	}
+	thread.Data = make([]byte, size)
+	if _, err := io.ReadFull(b, thread.Data); err != nil {
+		return thread, fmt.Errorf("failed to read %s state struct data: %v", d.cmd, err)
+	}
+	return thread, nil
+}
+
+func (d *loadDecoder) fvmlib() (LoadFvmlib, error) {
+	l := LoadFvmlib{LoadBytes: d.data}
+	if _, err := d.readCmd(&l.LoadFvmLibCmd); err != nil {
+		return l, err
+	}
+	var err error
+	l.Name, err = d.stringAt(l.NameOffset, fmt.Sprintf("invalid name in %s command", d.cmd))
+	return l, err
+}
+
+func (d *loadDecoder) loadFvmlib() (Load, error) {
+	l, err := d.fvmlib()
+	if err != nil {
+		return nil, err
+	}
+	return &l, nil
+}
+
+func (d *loadDecoder) idFvmlib() (Load, error) {
+	l, err := d.fvmlib()
+	if err != nil {
+		return nil, err
+	}
+	return &IDFvmlib{l}, nil
+}
+
+func (d *loadDecoder) ident() (Load, error) {
+	l := &Ident{LoadBytes: d.data}
+	if _, err := d.readCmd(&l.IdentCmd); err != nil {
+		return nil, err
+	}
+	data := d.data[binary.Size(l.IdentCmd):]
+	if len(data) > 0 && data[len(data)-1] != 0 {
+		return nil, &FormatError{d.offset, "unterminated string in LC_IDENT command", nil}
+	}
+	data = bytes.TrimRight(data, "\x00")
+	for len(data) > 0 {
+		str, rest, _ := bytes.Cut(data, []byte{0})
+		l.StrTable = append(l.StrTable, string(str))
+		data = rest
+	}
+	return l, nil
+}
+
+func (d *loadDecoder) fvmFile() (Load, error) {
+	l := &FvmFile{LoadBytes: d.data}
+	if _, err := d.readCmd(&l.FvmFileCmd); err != nil {
+		return nil, err
+	}
+	var err error
+	l.Name, err = d.stringAt(l.NameOffset, "invalid name in LC_FVMFILE command")
+	if err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+func (d *loadDecoder) preboundDylib() (Load, error) {
+	l := &PreboundDylib{LoadBytes: d.data}
+	if _, err := d.readCmd(&l.PreboundDylibCmd); err != nil {
+		return nil, err
+	}
+	var err error
+	l.Name, err = d.stringAt(l.NameOffset, "invalid name in LC_PREBOUND_DYLIB command")
+	if err != nil {
+		return nil, err
+	}
+	modulesStart := uint64(l.LinkedModulesOffset)
+	modulesSize := (uint64(l.NumModules) + 7) / 8
+	if !preboundDylibRangeValid(modulesStart, modulesSize, 0, uint64(len(d.data))) {
+		return nil, &FormatError{
+			d.offset, "invalid linked modules in LC_PREBOUND_DYLIB command", l.LinkedModulesOffset,
+		}
+	}
+	l.LinkedModulesBitVector = string(d.data[modulesStart : modulesStart+modulesSize])
+	if err := l.validateLayout(l.PreboundDylibCmd); err != nil {
+		return nil, &FormatError{d.offset, err.Error(), nil}
+	}
+	return l, nil
+}
+
+func (d *loadDecoder) twolevelHints() (Load, error) {
+	l := &TwolevelHints{LoadBytes: d.data}
+	b, err := d.readCmd(&l.TwolevelHintsCmd)
+	if err != nil {
+		return nil, err
+	}
+	if size := uint64(l.NumHints) * 4; size > uint64(b.Len()) {
+		return nil, fmt.Errorf("failed to read hints data: "+
+			"%d hints take %d bytes but the command has %d left", l.NumHints, size, b.Len())
+	}
+	l.Hints = make([]types.TwolevelHint, l.NumHints)
+	if err := binary.Read(b, d.f.ByteOrder, &l.Hints); err != nil {
+		return nil, fmt.Errorf("failed to read hints data: %v", err)
+	}
+	return l, nil
+}
+
+func (d *loadDecoder) codeSignature() (Load, error) {
+	l := &CodeSignature{LoadBytes: d.data}
+	if _, err := d.readCmd(&l.CodeSignatureCmd); err != nil {
+		return nil, err
+	}
+	csdat, err := d.f.readPayload(uint64(l.Offset), uint64(l.Size))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read CS data at offset=%#x; %v", l.Offset, err)
+	}
+	cs, err := codesign.ParseCodeSignature(csdat)
+	if err != nil {
+		return nil, fmt.Errorf("failed to ParseCodeSignature: %v", err)
+	}
+	l.CodeSignature = *cs
+	return l, nil
+}
+
+func (d *loadDecoder) splitInfo() (Load, error) {
+	l := &SplitInfo{LoadBytes: d.data}
+	if _, err := d.readCmd(&l.SegmentSplitInfoCmd); err != nil {
+		return nil, err
+	}
+	if l.Size > 0 {
+		ldat, err := d.f.readPayload(uint64(l.Offset), uint64(l.Size))
+		if err != nil {
+			return nil, fmt.Errorf("failed to read SplitInfo data at offset=%#x; %v",
+				l.Offset, err)
+		}
+		l.Version = ldat[0]
+	}
+	return l, nil
+}
+
+func (d *loadDecoder) dataInCode() (Load, error) {
+	l := &DataInCode{LoadBytes: d.data}
+	if _, err := d.readCmd(&l.DataInCodeCmd); err != nil {
+		return nil, err
+	}
+	ldat, err := d.f.readPayload(uint64(l.Offset), uint64(l.Size))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read DataInCode data at offset=%#x; %v", l.Offset, err)
+	}
+	l.Entries = make([]types.DataInCodeEntry, len(ldat)/binary.Size(types.DataInCodeEntry{}))
+	if err := binary.Read(bytes.NewReader(ldat), d.f.ByteOrder, &l.Entries); err != nil {
+		return nil, fmt.Errorf("failed to read LC_DATA_IN_CODE entries: %v", err)
+	}
+	return l, nil
+}
+
+func (d *loadDecoder) linkerOption() (Load, error) {
+	l := &LinkerOption{LoadBytes: d.data}
+	if _, err := d.readCmd(&l.LinkerOptionCmd); err != nil {
+		return nil, err
+	}
+	data := d.data[binary.Size(l.LinkerOptionCmd):]
+	for i := uint32(0); i < l.Count; i++ {
+		option, rest, ok := bytes.Cut(data, []byte{0})
+		if !ok {
+			return nil, &FormatError{d.offset, "unterminated option in LC_LINKER_OPTION command", i}
+		}
+		l.Options = append(l.Options, string(option))
+		data = rest
+	}
+	return l, nil
+}
+
+func (d *loadDecoder) note() (Load, error) {
+	l := &Note{LoadBytes: d.data, bo: d.f.ByteOrder}
+	if _, err := d.readCmd(&l.NoteCmd); err != nil {
+		return nil, err
+	}
+	var err error
+	if l.Data, err = d.f.readPayload(l.Offset, l.Size); err != nil {
+		return nil, fmt.Errorf("failed to read Note data at offset=%#x; %v", l.Offset, err)
+	}
+	return l, nil
+}
+
+func (d *loadDecoder) buildVersion() (Load, error) {
+	l := &BuildVersion{LoadBytes: d.data}
+	b, err := d.readCmd(&l.BuildVersionCmd)
+	if err != nil {
+		return nil, err
+	}
+	for i := uint32(0); i < l.NumTools; i++ {
+		var tool types.BuildVersionTool
+		if err := binary.Read(b, d.f.ByteOrder, &tool); err != nil {
+			return nil, fmt.Errorf("failed to read LC_BUILD_VERSION buildTool: %v", err)
+		}
+		l.Tools = append(l.Tools, tool)
+	}
+	return l, nil
+}
+
+func (d *loadDecoder) filesetEntry() (Load, error) {
+	l := &FilesetEntry{LoadBytes: d.data}
+	if _, err := d.readCmd(&l.FilesetEntryCmd); err != nil {
+		return nil, err
+	}
+	var err error
+	l.EntryID, err = d.stringAt(l.EntryIdOffset, "invalid name in load fileset entry command")
+	if err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// readPayload reads the size bytes that a load command declares at offset.
+func (f *File) readPayload(offset, size uint64) ([]byte, error) {
+	if offset > math.MaxInt64 {
+		return nil, fmt.Errorf("offset %#x overflows a file offset", offset)
+	}
+	data, err := saferio.ReadDataAt(f.cr, size, int64(offset))
+	if err != nil {
+		return nil, fmt.Errorf("%#x bytes at offset %#x: %v", size, offset, err)
+	}
+	return data, nil
 }
 
 // parseSymtab decodes the nlist entries in symdat. nameAt returns the name at
@@ -1621,21 +1238,19 @@ func cstring(b []byte) string {
 }
 
 func readString(r io.Reader) (string, error) {
-	var b byte
-	var str string
+	var b [1]byte
+	var str strings.Builder
 
 	for {
-		err := binary.Read(r, binary.BigEndian, &b)
-
-		if err != nil {
-			return str, err
+		if _, err := io.ReadFull(r, b[:]); err != nil {
+			return str.String(), err
 		}
 
-		if b == '\x00' {
-			return str, nil
+		if b[0] == '\x00' {
+			return str.String(), nil
 		}
 
-		str += string(b)
+		str.WriteRune(rune(b[0]))
 	}
 }
 
@@ -1699,7 +1314,27 @@ type addrReaderAt struct {
 }
 
 func (a *addrReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if err := checkAddrRange(a.addr, uint64(off)+uint64(len(p))); err != nil {
+		return 0, err
+	}
 	return a.r.ReadAtAddr(p, a.addr+uint64(off))
+}
+
+// readAddrRange reads size bytes at addr. It can read them in several parts,
+// each through its own address.
+func (f *File) readAddrRange(addr, size uint64) ([]byte, error) {
+	if err := checkAddrRange(addr, size); err != nil {
+		return nil, err
+	}
+	return saferio.ReadDataAt(&addrReaderAt{f.cr, addr}, size, 0)
+}
+
+// checkAddrRange checks that size bytes at addr do not wrap around to address 0.
+func checkAddrRange(addr, size uint64) error {
+	if size > 0 && addr > math.MaxUint64-(size-1) {
+		return fmt.Errorf("%#x bytes at address %#x are past the largest address", size, addr)
+	}
+	return nil
 }
 
 // ReadAt reads data at offset within MachO
@@ -1742,8 +1377,13 @@ func (f *File) GetVMAddress(offset uint64) (uint64, error) {
 
 func (f *File) getVMAddress(offset uint64) (uint64, error) {
 	for _, seg := range f.Segments() {
-		if seg.Offset <= offset && offset < seg.Offset+seg.Filesz {
-			return (offset - seg.Offset) + seg.Addr, nil
+		if offset >= seg.Offset && offset-seg.Offset < seg.Filesz {
+			delta := offset - seg.Offset
+			if seg.Addr > math.MaxUint64-delta {
+				return 0, fmt.Errorf("address of offset %#x in segment %s overflows",
+					offset, seg.Name)
+			}
+			return seg.Addr + delta, nil
 		}
 	}
 	return 0, fmt.Errorf("offset %#x not within any segment's file offset range", offset)
@@ -2183,44 +1823,41 @@ func (f *File) GetCStrings() (map[string]map[string]uint64, error) {
 	strs := make(map[string]map[string]uint64)
 
 	for _, sec := range f.Sections {
-		if sec.Flags.IsCstringLiterals() || sec.Name == "__os_log" {
-			// Thread-safe: Use ReadAtAddr which doesn't modify shared state
-			dat := make([]byte, sec.Size)
-			if _, err := f.cr.ReadAtAddr(dat, sec.Addr); err != nil {
-				return nil, fmt.Errorf("failed to read cstring data in %s.%s: %w", sec.Seg, sec.Name, err)
-			}
-
-			section := fmt.Sprintf("%s.%s", sec.Seg, sec.Name)
-			strs[section] = make(map[string]uint64)
-
-			text := string(dat)
-			for off := 0; off < len(text); {
-				end := strings.IndexByte(text[off:], 0)
-				if end < 0 {
-					break
-				}
-				pos := sec.Addr + uint64(off)
-				s := text[off : off+end]
-				off += end + 1
-
-				if len(s) > 0 {
-					// Check if string contains printable characters (including Unicode like emojis)
-					isPrintable := true
-					for _, r := range s {
-						if !unicode.IsPrint(r) && !unicode.IsSpace(r) {
-							isPrintable = false
-							break
-						}
-					}
-					if isPrintable {
-						strs[section][s] = pos
-					}
-				}
-			}
+		if !sec.Flags.IsCstringLiterals() && sec.Name != "__os_log" {
+			continue
 		}
+		// Thread-safe: Use ReadAtAddr which doesn't modify shared state
+		dat, err := f.readAddrRange(sec.Addr, sec.Size)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read cstring data in %s.%s: %w",
+				sec.Seg, sec.Name, err)
+		}
+		strs[fmt.Sprintf("%s.%s", sec.Seg, sec.Name)] = printableCStrings(string(dat), sec.Addr)
 	}
 
 	return strs, nil
+}
+
+// printableCStrings returns the address of each terminated string in text,
+// which is at addr, that has only printable characters.
+func printableCStrings(text string, addr uint64) map[string]uint64 {
+	strs := make(map[string]uint64)
+	for {
+		s, rest, ok := strings.Cut(text, "\x00")
+		if !ok {
+			return strs
+		}
+		// Check if string contains printable characters (including Unicode like emojis)
+		if len(s) > 0 && strings.IndexFunc(s, isUnprintable) < 0 {
+			strs[s] = addr
+		}
+		addr += uint64(len(s)) + 1
+		text = rest
+	}
+}
+
+func isUnprintable(r rune) bool {
+	return !unicode.IsPrint(r) && !unicode.IsSpace(r)
 }
 
 // GetCStringAtOffset returns a c-string at a given offset into the MachO
@@ -2275,7 +1912,7 @@ func (f *File) GetCStringAtOffset(strOffset int64) (string, error) {
 func (f *File) IsCString(addr uint64) (string, bool) {
 	for _, sec := range f.Sections {
 		if sec.Flags.IsCstringLiterals() {
-			if sec.Addr <= addr && addr < sec.Addr+sec.Size {
+			if addr >= sec.Addr && addr-sec.Addr < sec.Size {
 				str, err := f.GetCString(addr)
 				if err != nil {
 					return "", false
@@ -2374,7 +2011,7 @@ func (f *File) FindSectionForVMAddr(vmAddr uint64) *types.Section {
 		}
 	}
 	for _, sec := range f.Sections {
-		if sec.Addr <= vmAddr && vmAddr < sec.Addr+sec.Size {
+		if vmAddr >= sec.Addr && vmAddr-sec.Addr < sec.Size {
 			return sec
 		}
 	}
@@ -2564,8 +2201,8 @@ func (f *File) GetFunctionVariants() (*types.FuncVarData, error) {
 	}
 
 	// Read the payload data
-	data := make([]byte, fv.Size)
-	if _, err := f.cr.ReadAt(data, int64(fv.Offset)); err != nil {
+	data, err := f.readPayload(uint64(fv.Offset), uint64(fv.Size))
+	if err != nil {
 		return nil, fmt.Errorf("failed to read function variants data: %v", err)
 	}
 
@@ -2596,8 +2233,8 @@ func (f *File) GetFunctionVariantFixups() (*types.FuncVarFixupsData, error) {
 	}
 
 	// Read the payload data
-	data := make([]byte, fv.Size)
-	if _, err := f.cr.ReadAt(data, int64(fv.Offset)); err != nil {
+	data, err := f.readPayload(uint64(fv.Offset), uint64(fv.Size))
+	if err != nil {
 		return nil, fmt.Errorf("failed to read function variant fixups data: %v", err)
 	}
 
@@ -2935,8 +2572,9 @@ func (f *File) loadFunctions(data ...byte) []types.Function {
 	}
 
 	if len(data) == 0 {
-		data = make([]byte, fs.Size)
-		if _, err := f.cr.ReadAt(data, int64(fs.Offset)); err != nil {
+		var err error
+		data, err = f.readPayload(uint64(fs.Offset), uint64(fs.Size))
+		if err != nil {
 			return nil
 		}
 	}
@@ -3023,9 +2661,11 @@ func (f *File) GetFunctionData(fn types.Function) ([]byte, error) {
 	if fn.EndAddr <= fn.StartAddr {
 		return nil, fmt.Errorf("invalid function range %#x - %#x", fn.StartAddr, fn.EndAddr)
 	}
-	data := make([]byte, fn.EndAddr-fn.StartAddr)
-	if _, err := f.cr.ReadAtAddr(data, fn.StartAddr); err != nil {
-		return nil, fmt.Errorf("failed to read data at address %#x: %v", fn.StartAddr, err)
+	size := fn.EndAddr - fn.StartAddr
+	data, err := f.readAddrRange(fn.StartAddr, size)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %#x bytes of data at address %#x: %v",
+			size, fn.StartAddr, err)
 	}
 	return data, nil
 }
@@ -3050,28 +2690,33 @@ func (f *File) DyldExportsTrie() *DyldExportsTrie {
 	return nil
 }
 
-// DyldExports returns the dyld export trie symbols
+// GetDyldExport returns the export of a symbol in the dyld export trie
 func (f *File) GetDyldExport(symbol string) (*trie.TrieExport, error) {
-	if dxt := f.DyldExportsTrie(); dxt == nil {
+	dxt := f.DyldExportsTrie()
+	if dxt == nil {
 		return nil, fmt.Errorf("macho does not contain LC_DYLD_EXPORTS_TRIE")
-	} else {
-		var err error
-		var r *bytes.Reader
-		if f.exptrieData != nil {
-			r = bytes.NewReader(f.exptrieData)
-		} else {
-			f.exptrieData = make([]byte, dxt.Size)
-			if _, err := f.cr.ReadAt(f.exptrieData, int64(dxt.Offset)); err != nil {
-				f.exptrieData = nil
-				return nil, fmt.Errorf("failed to read %s data at offset=%#x; %v", types.LC_DYLD_EXPORTS_TRIE, int64(dxt.Offset), err)
-			}
-			r = bytes.NewReader(f.exptrieData)
-		}
-		if _, err = trie.WalkTrie(r, symbol); err != nil {
+	}
+	if f.exptrieData == nil {
+		data, err := f.readExportsTrie(dxt)
+		if err != nil {
 			return nil, err
 		}
-		return trie.ReadExport(r, symbol, f.preferredLoadAddress())
+		f.exptrieData = data
 	}
+	r := bytes.NewReader(f.exptrieData)
+	if _, err := trie.WalkTrie(r, symbol); err != nil {
+		return nil, err
+	}
+	return trie.ReadExport(r, symbol, f.preferredLoadAddress())
+}
+
+func (f *File) readExportsTrie(dxt *DyldExportsTrie) ([]byte, error) {
+	data, err := f.readPayload(uint64(dxt.Offset), uint64(dxt.Size))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s data at offset=%#x; %v",
+			types.LC_DYLD_EXPORTS_TRIE, dxt.Offset, err)
+	}
+	return data, nil
 }
 
 // DyldExports returns the dyld export trie symbols
@@ -3086,7 +2731,6 @@ func (f *File) DyldExports() ([]trie.TrieExport, error) {
 // loadExports is DyldExports for callers that keep the exports private and
 // unchanged.
 func (f *File) loadExports() ([]trie.TrieExport, error) {
-	var err error
 	if f.exp != nil {
 		return f.exp, nil
 	}
@@ -3094,9 +2738,9 @@ func (f *File) loadExports() ([]trie.TrieExport, error) {
 		if dxt.Size == 0 {
 			return []trie.TrieExport{}, nil
 		}
-		data := make([]byte, dxt.Size)
-		if _, err := f.cr.ReadAt(data, int64(dxt.Offset)); err != nil {
-			return nil, fmt.Errorf("failed to read %s data at offset=%#x; %v", types.LC_DYLD_EXPORTS_TRIE, int64(dxt.Offset), err)
+		data, err := f.readExportsTrie(dxt)
+		if err != nil {
+			return nil, err
 		}
 		f.exp, err = trie.ParseTrieExports(bytes.NewReader(data), f.GetBaseAddress())
 		if err != nil {
@@ -3138,124 +2782,155 @@ func (f *File) DyldChainedFixups() (*fixupchains.DyldChainedFixups, error) {
 
 	for _, l := range f.Loads {
 		if dcfLC, ok := l.(*DyldChainedFixups); ok {
-			data := make([]byte, dcfLC.Size)
-			if _, err := f.cr.ReadAt(data, int64(dcfLC.Offset)); err != nil {
-				return nil, fmt.Errorf("failed to read DyldChainedFixups data at offset=%#x; %v", int64(dcfLC.Offset), err)
+			dcf, err := f.parseDyldChainedFixups(dcfLC)
+			if err != nil {
+				return nil, err
 			}
-			dcf := fixupchains.NewChainedFixups(bytes.NewReader(data), &f.cr, f.ByteOrder)
-			if err := dcf.ParseStarts(); err != nil {
-				return nil, fmt.Errorf("failed to parse dyld chained fixup starts: %v", err)
-			}
-			segs := f.Segments()
-			for idx, start := range dcf.Starts {
-				if idx < len(segs) && start.PageStarts != nil {
-					// Replacing SegmentOffset(vmaddr) with FileOffset
-					// (for static analysis of binaries with split segs
-					// since we aren't actually loading the MachO
-					// ref: void Adjustor<P>::adjustChainedFixups() in
-					// dyld-750.6/dyld3/shared-cache/AdjustDylibSegments.cpp
-					dcf.Starts[idx].SegmentOffset = segs[idx].Offset
-				}
-			}
-			dcf.ResetSegmentIndex()
-			if err := dcf.EnsureImports(); err != nil {
-				return nil, fmt.Errorf("failed to parse dyld chained fixup imports: %v", err)
-			}
-			if len(dcf.Starts) > 0 {
-				f.vma.ChainedPointerFormat = uint16(dcf.Starts[0].PointerFormat)
-			}
-
 			f.dcf = dcf // cache
-
 			return dcf, nil
 		}
 	}
 	return nil, fmt.Errorf("macho does not contain LC_DYLD_CHAINED_FIXUPS")
 }
 
+func (f *File) parseDyldChainedFixups(
+	cmd *DyldChainedFixups,
+) (*fixupchains.DyldChainedFixups, error) {
+	data, err := f.readPayload(uint64(cmd.Offset), uint64(cmd.Size))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read DyldChainedFixups data at offset=%#x; %v",
+			cmd.Offset, err)
+	}
+	dcf := fixupchains.NewChainedFixups(bytes.NewReader(data), &f.cr, f.ByteOrder)
+	if err := dcf.ParseStarts(); err != nil {
+		return nil, fmt.Errorf("failed to parse dyld chained fixup starts: %v", err)
+	}
+	segs := f.Segments() // the caller may have changed them
+	if f.segmentsExcluded {
+		segs = f.allSegments
+	}
+	if err := placeChainedStarts(dcf, segs); err != nil {
+		return nil, fmt.Errorf("failed to parse dyld chained fixup starts: %w", err)
+	}
+	if err := dcf.EnsureImports(); err != nil {
+		return nil, fmt.Errorf("failed to parse dyld chained fixup imports: %v", err)
+	}
+	if len(dcf.Starts) > 0 {
+		f.vma.ChainedPointerFormat = uint16(dcf.Starts[0].PointerFormat)
+	}
+	return dcf, nil
+}
+
+// placeChainedStarts gives the starts of each segment its place in the file.
+func placeChainedStarts(dcf *fixupchains.DyldChainedFixups, segs Segments) error {
+	for idx := range dcf.Starts {
+		start := &dcf.Starts[idx]
+		if idx >= len(segs) {
+			if slices.ContainsFunc(start.PageStarts, isChainStart) {
+				return fmt.Errorf("chain starts of segment %d are outside the %d segments",
+					idx, len(segs))
+			}
+			continue
+		}
+		if start.PageStarts != nil {
+			// Replacing SegmentOffset(vmaddr) with FileOffset
+			// (for static analysis of binaries with split segs
+			// since we aren't actually loading the MachO
+			// ref: void Adjustor<P>::adjustChainedFixups() in
+			// dyld-750.6/dyld3/shared-cache/AdjustDylibSegments.cpp
+			start.SetSegment(segs[idx].Offset, min(segs[idx].Memsz, segs[idx].Filesz))
+		}
+	}
+	dcf.ResetSegmentIndex()
+	return nil
+}
+
+func isChainStart(start fixupchains.DCPtrStart) bool {
+	return start != fixupchains.DYLD_CHAINED_PTR_START_NONE
+}
+
+type splitSegHandler = func(
+	fromSectionIndex, fromSectionOffset, toSectionIndex, toSectionOffset uint64,
+	kind types.SplitInfoKind,
+)
+
 func (f *File) ForEachV2SplitSegReference(handler func(fromSectionIndex, fromSectionOffset, toSectionIndex, toSectionOffset uint64, kind types.SplitInfoKind)) error {
 	for _, l := range f.Loads {
-		if si, ok := l.(*SplitInfo); ok {
-			if si.Size == 0 {
-				return nil
-			}
-			data := make([]byte, si.Size)
-			if _, err := f.cr.ReadAt(data, int64(si.Offset)); err != nil {
-				return fmt.Errorf("failed to read %s data at offset=%#x; %v", types.LC_SEGMENT_SPLIT_INFO, int64(si.Offset), err)
-			}
-
-			r := bytes.NewReader(data)
-
-			var version uint8
-			if err := binary.Read(r, f.ByteOrder, &version); err != nil {
-				return fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO Version: %v", err)
-			}
-			if version != types.DYLD_CACHE_ADJ_V2_FORMAT {
-				return nil
-			}
-
-			sectionCount, err := trie.ReadUleb128(r)
-			if err != nil {
-				return fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO SectionCount: %v", err)
-			}
-
-			for i := uint64(0); i < sectionCount; i++ {
-				fromSectionIndex, err := trie.ReadUleb128(r)
-				if err != nil {
-					return fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO fromSectionIndex: %v", err)
-				}
-				toSectionIndex, err := trie.ReadUleb128(r)
-				if err != nil {
-					return fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO toSectionIndex: %v", err)
-				}
-				toOffsetCount, err := trie.ReadUleb128(r)
-				if err != nil {
-					return fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO toOffsetCount: %v", err)
-				}
-
-				var toSectionOffset uint64
-				for j := uint64(0); j < toOffsetCount; j++ {
-					toSectionDelta, err := trie.ReadUleb128(r)
-					if err != nil {
-						return fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO toSectionDelta: %v", err)
-					}
-					fromOffsetCount, err := trie.ReadUleb128(r)
-					if err != nil {
-						return fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO fromOffsetCount: %v", err)
-					}
-
-					toSectionOffset += toSectionDelta
-					for k := uint64(0); k < fromOffsetCount; k++ {
-						kind, err := trie.ReadUleb128(r)
-						if err != nil {
-							return fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO kind: %v", err)
-						}
-						if kind > 13 {
-							return fmt.Errorf("invalid LC_SEGMENT_SPLIT_INFO kind: %d", kind)
-						}
-
-						fromSectDeltaCount, err := trie.ReadUleb128(r)
-						if err != nil {
-							return fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO fromSectDeltaCount: %v", err)
-						}
-
-						var fromSectionOffset uint64
-						for l := uint64(0); l < fromSectDeltaCount; l++ {
-							delta, err := trie.ReadUleb128(r)
-							if err != nil {
-								return fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO delta: %v", err)
-							}
-
-							fromSectionOffset += delta
-
-							handler(fromSectionIndex, fromSectionOffset, toSectionIndex, toSectionOffset, types.SplitInfoKind(kind))
-						}
-					}
-				}
-			}
+		si, ok := l.(*SplitInfo)
+		if !ok {
+			continue
+		}
+		if si.Size == 0 {
+			return nil
+		}
+		data, err := f.readPayload(uint64(si.Offset), uint64(si.Size))
+		if err != nil {
+			return fmt.Errorf("failed to read %s data at offset=%#x; %v",
+				types.LC_SEGMENT_SPLIT_INFO, si.Offset, err)
+		}
+		if data[0] != types.DYLD_CACHE_ADJ_V2_FORMAT {
+			return nil
+		}
+		r := splitSegReader{r: bytes.NewReader(data[1:]), handler: handler}
+		if err := r.forEachReference(); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// splitSegReader reads LC_SEGMENT_SPLIT_INFO data. After an error it reads
+// nothing more, and every number is 0.
+type splitSegReader struct {
+	r       *bytes.Reader
+	handler splitSegHandler
+	err     error
+
+	fromSection, toSection, toOffset uint64
+}
+
+func (s *splitSegReader) uleb(name string) uint64 {
+	if s.err != nil {
+		return 0
+	}
+	value, err := trie.ReadUleb128(s.r)
+	if err != nil {
+		s.err = fmt.Errorf("failed to read LC_SEGMENT_SPLIT_INFO %s: %v", name, err)
+		return 0
+	}
+	return value
+}
+
+func (s *splitSegReader) forEachReference() error {
+	for i := s.uleb("SectionCount"); i > 0 && s.err == nil; i-- {
+		s.fromSection = s.uleb("fromSectionIndex")
+		s.toSection = s.uleb("toSectionIndex")
+		s.toOffset = 0
+		for j := s.uleb("toOffsetCount"); j > 0 && s.err == nil; j-- {
+			s.toOffset += s.uleb("toSectionDelta")
+			for k := s.uleb("fromOffsetCount"); k > 0 && s.err == nil; k-- {
+				s.references()
+			}
+		}
+	}
+	return s.err
+}
+
+// references passes the references of one kind to the handler.
+func (s *splitSegReader) references() {
+	kind := s.uleb("kind")
+	if kind > 13 {
+		s.err = fmt.Errorf("invalid LC_SEGMENT_SPLIT_INFO kind: %d", kind)
+		return
+	}
+	var fromOffset uint64
+	for i := s.uleb("fromSectDeltaCount"); i > 0; i-- {
+		fromOffset += s.uleb("delta")
+		if s.err != nil {
+			return
+		}
+		s.handler(s.fromSection, fromOffset, s.toSection, s.toOffset, types.SplitInfoKind(kind))
+	}
 }
 
 func (f *File) GetEmbeddedInfoPlist() ([]byte, error) {
@@ -3323,80 +2998,16 @@ func (f *File) GetEmbeddedLLVMBitcode() (*xar.Reader, error) {
 
 // DWARF returns the DWARF debug information for the Mach-O file.
 func (f *File) DWARF() (*dwarf.Data, error) {
-	dwarfSuffix := func(s *types.Section) string {
-		sectname := s.Name
-		var pfx int
-		switch {
-		case strings.HasPrefix(sectname, "__debug_"):
-			pfx = 8
-		case strings.HasPrefix(sectname, "__zdebug_"):
-			pfx = 9
-		default:
-			return ""
-		}
-		// Mach-O executables truncate section names to 16 characters, mangling some DWARF sections.
-		// As of DWARFv5 these are the only problematic section names (see DWARFv5 Appendix G).
-		for _, longname := range []string{
-			"__debug_str_offsets",
-			"__zdebug_line_str",
-			"__zdebug_loclists",
-			"__zdebug_pubnames",
-			"__zdebug_pubtypes",
-			"__zdebug_rnglists",
-			"__zdebug_str_offsets",
-		} {
-			if sectname == longname[:16] {
-				sectname = longname
-				break
-			}
-		}
-		return sectname[pfx:]
-	}
-	appleSuffix := func(s *types.Section) string {
-		switch {
-		case strings.HasPrefix(s.Name, "__apple_"):
-			return s.Name[8:]
-		default:
-			return ""
-		}
-	}
-	sectionData := func(s *types.Section) ([]byte, error) {
-		b, err := s.Data()
-		if err != nil && uint64(len(b)) < s.Size {
-			return nil, err
-		}
-
-		if len(b) >= 12 && string(b[:4]) == "ZLIB" {
-			dlen := binary.BigEndian.Uint64(b[4:12])
-			dbuf := make([]byte, dlen)
-			r, err := zlib.NewReader(bytes.NewBuffer(b[12:]))
-			if err != nil {
-				return nil, err
-			}
-			if _, err := io.ReadFull(r, dbuf); err != nil {
-				return nil, err
-			}
-			if err := r.Close(); err != nil {
-				return nil, err
-			}
-			b = dbuf
-		}
-		return b, nil
-	}
-
 	// There are many other DWARF sections, but these
 	// are the ones the debug/dwarf package uses.
 	// Don't bother loading others.
 	var dat = map[string][]byte{"abbrev": nil, "info": nil, "str": nil, "line": nil, "ranges": nil}
 	for _, s := range f.Sections {
 		suffix := dwarfSuffix(s)
-		if suffix == "" {
-			continue
-		}
 		if _, ok := dat[suffix]; !ok {
 			continue
 		}
-		b, err := sectionData(s)
+		b, err := dwarfSectionData(s)
 		if err != nil {
 			return nil, err
 		}
@@ -3407,60 +3018,123 @@ func (f *File) DWARF() (*dwarf.Data, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := f.addDWARFSections(d, dat); err != nil {
+		return nil, err
+	}
+	if err := f.addAppleHashes(d, dat); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
 
-	// Look for DWARF4 .debug_types sections and DWARF5 sections.
+// addDWARFSections adds the DWARF4 .debug_types sections and DWARF5 sections
+// that are not in loaded.
+func (f *File) addDWARFSections(d *dwarf.Data, loaded map[string][]byte) error {
 	for i, s := range f.Sections {
 		suffix := dwarfSuffix(s)
 		if suffix == "" {
 			continue
 		}
-		if _, ok := dat[suffix]; ok {
-			// Already handled.
+		if _, ok := loaded[suffix]; ok {
 			continue
 		}
-
-		b, err := sectionData(s)
+		b, err := dwarfSectionData(s)
 		if err != nil {
-			return nil, err
+			return err
 		}
-
-		if suffix == "types" {
+		switch suffix {
+		case "types":
 			err = d.AddTypes(fmt.Sprintf("types-%d", i), b)
-		} else if suffix == "names" {
-			if err := d.AddNames(suffix, b); err != nil {
-				return nil, err
-			}
-		} else {
+		case "names":
+			err = d.AddNames(suffix, b)
+		default:
 			err = d.AddSection(".debug_"+suffix, b)
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
+	return nil
+}
 
-	// Look for Apple HASH table .apple_names, .apple_types, .apple_namespaces or .apple_objc sections.
+// addAppleHashes adds the Apple HASH tables .apple_names, .apple_types,
+// .apple_namespaces and .apple_objc, each once.
+func (f *File) addAppleHashes(d *dwarf.Data, loaded map[string][]byte) error {
 	for _, s := range f.Sections {
-		suffix := appleSuffix(s)
-		if suffix == "" {
+		suffix, ok := strings.CutPrefix(s.Name, "__apple_")
+		if !ok || suffix == "" {
 			continue
 		}
-		if _, ok := dat[suffix]; ok {
-			// Already handled.
+		if _, ok := loaded[suffix]; ok {
 			continue
 		}
-
-		b, err := sectionData(s)
+		b, err := dwarfSectionData(s)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		dat[suffix] = b
+		loaded[suffix] = b
 		// TODO: finish implementing this.
 		if err := d.AddHashes(suffix, b); err != nil {
-			return nil, err
+			return err
 		}
 	}
+	return nil
+}
 
-	return d, nil
+// dwarfSuffix returns the name of a DWARF section without its prefix, or an
+// empty string for other sections.
+func dwarfSuffix(s *types.Section) string {
+	sectname := s.Name
+	var pfx int
+	switch {
+	case strings.HasPrefix(sectname, "__debug_"):
+		pfx = 8
+	case strings.HasPrefix(sectname, "__zdebug_"):
+		pfx = 9
+	default:
+		return ""
+	}
+	// Mach-O executables truncate section names to 16 characters, mangling some DWARF sections.
+	// As of DWARFv5 these are the only problematic section names (see DWARFv5 Appendix G).
+	for _, longname := range []string{
+		"__debug_str_offsets",
+		"__zdebug_line_str",
+		"__zdebug_loclists",
+		"__zdebug_pubnames",
+		"__zdebug_pubtypes",
+		"__zdebug_rnglists",
+		"__zdebug_str_offsets",
+	} {
+		if sectname == longname[:16] {
+			sectname = longname
+			break
+		}
+	}
+	return sectname[pfx:]
+}
+
+func dwarfSectionData(s *types.Section) ([]byte, error) {
+	b, err := s.Data()
+	if err != nil && uint64(len(b)) < s.Size {
+		return nil, err
+	}
+	if len(b) < 12 || string(b[:4]) != "ZLIB" {
+		return b, nil
+	}
+	dlen := binary.BigEndian.Uint64(b[4:12])
+	r, err := zlib.NewReader(bytes.NewReader(b[12:]))
+	if err != nil {
+		return nil, err
+	}
+	data, err := saferio.ReadData(r, dlen)
+	if err != nil {
+		return nil, fmt.Errorf("failed to uncompress section %s.%s to its declared %#x bytes: %w",
+			s.Seg, s.Name, dlen, err)
+	}
+	if err := r.Close(); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // GetBindInfo returns the binds of LC_DYLD_INFO(_ONLY). The result, or the
@@ -3469,16 +3143,24 @@ func (f *File) GetBindInfo() (types.Binds, error) {
 	if f.binds != nil || f.bindsErr != nil {
 		return f.binds, f.bindsErr
 	}
-	dinfo := f.DyldInfo()
+	dinfo := f.anyDyldInfo()
 	if dinfo == nil {
-		only := f.DyldInfoOnly()
-		if only == nil {
-			return nil, ErrMachODyldInfoNotFound
-		}
-		dinfo = &only.DyldInfo
+		return nil, ErrMachODyldInfoNotFound
 	}
 	f.binds, f.bindsErr = f.readBindInfo(dinfo)
 	return f.binds, f.bindsErr
+}
+
+// anyDyldInfo returns LC_DYLD_INFO or else LC_DYLD_INFO_ONLY, or nil if
+// neither exists.
+func (f *File) anyDyldInfo() *DyldInfo {
+	if dinfo := f.DyldInfo(); dinfo != nil {
+		return dinfo
+	}
+	if only := f.DyldInfoOnly(); only != nil {
+		return &only.DyldInfo
+	}
+	return nil
 }
 
 // readBindInfo returns no binds unless every list can be read.
@@ -3496,8 +3178,8 @@ func (f *File) readBindInfo(dinfo *DyldInfo) (types.Binds, error) {
 		if list.size == 0 {
 			continue
 		}
-		dat := make([]byte, list.size)
-		if _, err := f.cr.ReadAt(dat, int64(list.off)); err != nil {
+		dat, err := f.readPayload(uint64(list.off), uint64(list.size))
+		if err != nil {
 			return nil, fmt.Errorf("failed to read %s info: %v", list.name, err)
 		}
 		bs, err := f.parseBinds(bytes.NewReader(dat), list.kind)
@@ -3513,31 +3195,18 @@ func (f *File) GetRebaseInfo() ([]types.Rebase, error) {
 	if f.rebasesDone {
 		return f.rebases, nil
 	}
-	var (
-		rebaseOff  uint32
-		rebaseSize uint32
-	)
-
-	switch {
-	case f.DyldInfo() != nil:
-		dinfo := f.DyldInfo()
-		rebaseOff = dinfo.RebaseOff
-		rebaseSize = dinfo.RebaseSize
-	case f.DyldInfoOnly() != nil:
-		dinfo := f.DyldInfoOnly()
-		rebaseOff = dinfo.RebaseOff
-		rebaseSize = dinfo.RebaseSize
-	default:
+	dinfo := f.anyDyldInfo()
+	if dinfo == nil {
 		return nil, ErrMachODyldInfoNotFound
 	}
 
-	if rebaseSize == 0 {
+	if dinfo.RebaseSize == 0 {
 		f.rebasesDone = true
 		return nil, nil
 	}
 
-	dat := make([]byte, rebaseSize)
-	if _, err := f.cr.ReadAt(dat, int64(rebaseOff)); err != nil {
+	dat, err := f.readPayload(uint64(dinfo.RebaseOff), uint64(dinfo.RebaseSize))
+	if err != nil {
 		return nil, fmt.Errorf("failed to read rebase info: %v", err)
 	}
 
@@ -3552,27 +3221,18 @@ func (f *File) GetRebaseInfo() ([]types.Rebase, error) {
 }
 
 func (f *File) GetExports() ([]trie.TrieExport, error) {
-	if dinfo := f.DyldInfo(); dinfo != nil {
-		if dinfo.ExportSize > 0 {
-			dat := make([]byte, dinfo.ExportSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.ExportOff)); err != nil {
-				return nil, fmt.Errorf("failed to read bind info: %v", err)
-			}
-			return trie.ParseTrieExports(bytes.NewReader(dat), f.GetBaseAddress())
-		}
-	} else if dinfo := f.DyldInfoOnly(); dinfo != nil {
-		if dinfo.ExportSize > 0 {
-			// addr := linkedit.Addr + (uint64(dinfo.ExportOff) - linkedit.Offset)
-			dat := make([]byte, dinfo.ExportSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.ExportOff)); err != nil {
-				return nil, fmt.Errorf("failed to read bind info: %v", err)
-			}
-			return trie.ParseTrieExports(bytes.NewReader(dat), f.GetBaseAddress())
-		}
-	} else {
+	dinfo := f.anyDyldInfo()
+	if dinfo == nil {
 		return nil, ErrMachODyldInfoNotFound
 	}
-	return nil, nil
+	if dinfo.ExportSize == 0 {
+		return nil, nil
+	}
+	dat, err := f.readPayload(uint64(dinfo.ExportOff), uint64(dinfo.ExportSize))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read export info: %v", err)
+	}
+	return trie.ParseTrieExports(bytes.NewReader(dat), f.GetBaseAddress())
 }
 
 // ImportedSymbols returns the names of all symbols

@@ -25,6 +25,7 @@ func newOpcodeTestFile(t *testing.T, pointers ...uint64) *File {
 		Loads: loads{
 			&Segment{SegmentHeader: SegmentHeader{
 				LoadCmd: types.LC_SEGMENT_64, Name: "__DATA", Addr: 0x1000, Memsz: 0x100,
+				Filesz: 0x100,
 			}},
 		},
 	}}
@@ -85,7 +86,8 @@ func TestParseBindsOffsets(t *testing.T) {
 		types.BIND_OPCODE_DONE,
 		0xff, // not reached
 	}
-	binds, err := newOpcodeTestFile(t).parseBinds(bytes.NewReader(opcodes), types.BIND_KIND)
+	binds, err := newOpcodeTestFile(t, make([]uint64, 0x20)...).parseBinds(
+		bytes.NewReader(opcodes), types.BIND_KIND)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +430,9 @@ func swiftSectionFixture(t *testing.T, name string, content []byte) *File {
 	section := types.Section{SectionHeader: types.SectionHeader{
 		Seg: "__TEXT", Name: name, Addr: 0x1c00, Offset: 0xc00, Size: uint64(len(content)),
 	}}
-	section.Put64(data[types.FileHeaderSize64+binary.Size(types.Segment64{}):], binary.LittleEndian)
+	command := data[types.FileHeaderSize64+binary.Size(types.Segment64{}):]
+	copy(command, make([]byte, 16)) // the name can be shorter than the one it replaces
+	section.Put64(command, binary.LittleEndian)
 	copy(data[0xc00:], content)
 	f, err := NewFile(bytes.NewReader(data))
 	if err != nil {

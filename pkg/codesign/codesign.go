@@ -95,9 +95,28 @@ func (cs *CodeSignature) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// blobReader reads the blobs of a code signature.
+type blobReader struct {
+	*bytes.Reader
+	data []byte // what Reader reads
+	used uint64 // total length of the blobs read so far
+}
+
+// use counts a blob of length bytes. Each slot has a blob of its own, so
+// together they fit in the signature. Otherwise a small signature could list
+// one large blob thousands of times.
+func (r *blobReader) use(length uint32) error {
+	r.used += uint64(length)
+	if r.used > uint64(r.Size()) {
+		return fmt.Errorf("blobs overlap: the first ones take %d bytes "+
+			"of the %d-byte code signature", r.used, r.Size())
+	}
+	return nil
+}
+
 // ParseCodeSignature parses the LC_CODE_SIGNATURE data
 func ParseCodeSignature(cmddat []byte) (*CodeSignature, error) {
-	r := bytes.NewReader(cmddat)
+	r := &blobReader{Reader: bytes.NewReader(cmddat), data: cmddat}
 	cs := &CodeSignature{}
 
 	csBlob := types.SuperBlob{}
@@ -105,6 +124,12 @@ func ParseCodeSignature(cmddat []byte) (*CodeSignature, error) {
 		return nil, err
 	}
 
+	size := uint64(csBlob.Count) * uint64(binary.Size(types.BlobIndex{}))
+	if size > uint64(r.Len()) {
+		return nil, fmt.Errorf(
+			"index of %d blobs takes %d bytes but the code signature has %d left",
+			csBlob.Count, size, r.Len())
+	}
 	csIndex := make([]types.BlobIndex, csBlob.Count)
 	if err := binary.Read(r, binary.BigEndian, &csIndex); err != nil {
 		return nil, err
@@ -118,7 +143,7 @@ func ParseCodeSignature(cmddat []byte) (*CodeSignature, error) {
 	return cs, nil
 }
 
-func (cs *CodeSignature) parseSlot(r *bytes.Reader, index types.BlobIndex) error {
+func (cs *CodeSignature) parseSlot(r *blobReader, index types.BlobIndex) error {
 	r.Seek(int64(index.Offset), io.SeekStart)
 
 	if slot, ok := dataSlots[index.Type]; ok {
@@ -171,7 +196,7 @@ var dataSlots = map[types.SlotType]struct {
 		func(cs *CodeSignature, data []byte) { cs.LibraryConstraints = data }},
 }
 
-func readSlotData(r *bytes.Reader, index types.BlobIndex, magic types.Magic) ([]byte, error) {
+func readSlotData(r *blobReader, index types.BlobIndex, magic types.Magic) ([]byte, error) {
 	hdr := types.BlobHeader{}
 	if err := binary.Read(r, binary.BigEndian, &hdr); err != nil {
 		return nil, err
@@ -184,12 +209,15 @@ func readSlotData(r *bytes.Reader, index types.BlobIndex, magic types.Magic) ([]
 
 // readPayload reads the rest of the total-byte blob at offset, whose header
 // has just been read from r.
-func readPayload(r *bytes.Reader, total uint32, headerSize int, offset uint32) ([]byte, error) {
+func readPayload(r *blobReader, total uint32, headerSize int, offset uint32) ([]byte, error) {
 	if total < uint32(headerSize) {
 		return nil, fmt.Errorf("invalid blob length %d (header %d)", total, headerSize)
 	}
 	if uint64(offset)+uint64(total) > uint64(r.Size()) {
 		return nil, fmt.Errorf("blob length %d exceeds code signature data", total)
+	}
+	if err := r.use(total); err != nil {
+		return nil, err
 	}
 	data := make([]byte, int(total)-headerSize)
 	if _, err := io.ReadFull(r, data); err != nil {
@@ -198,7 +226,7 @@ func readPayload(r *bytes.Reader, total uint32, headerSize int, offset uint32) (
 	return data, nil
 }
 
-func (cs *CodeSignature) parseRequirements(r *bytes.Reader, offset uint32) error {
+func (cs *CodeSignature) parseRequirements(r *blobReader, offset uint32) error {
 	var hdr types.RequirementsBlob
 	if err := binary.Read(r, binary.BigEndian, &hdr); err != nil {
 		return err
@@ -215,11 +243,18 @@ func (cs *CodeSignature) parseRequirements(r *bytes.Reader, offset uint32) error
 	return nil
 }
 
-func parseCodeDirectory(r *bytes.Reader, offset uint32) (*types.CodeDirectory, error) {
+func parseCodeDirectory(blobs *blobReader, offset uint32) (*types.CodeDirectory, error) {
 	var cd types.CodeDirectory
-	if err := readCodeDirectoryBlobHeader(r, &cd, offset); err != nil {
+	if err := readCodeDirectoryBlobHeader(blobs.Reader, &cd, offset); err != nil {
 		return nil, err
 	}
+	if err := blobs.use(cd.BlobHeader.Length); err != nil {
+		return nil, err
+	}
+	// All that the header locates is in the directory, so r ends where that does.
+	end := uint64(offset) + uint64(cd.BlobHeader.Length)
+	r := bytes.NewReader(blobs.data[:end])
+	r.Seek(int64(offset)+int64(binary.Size(cd.BlobHeader)), io.SeekStart)
 	if err := binary.Read(r, binary.BigEndian, &cd.Header.CdEarliest); err != nil {
 		return nil, err
 	}
@@ -231,12 +266,7 @@ func parseCodeDirectory(r *bytes.Reader, offset uint32) (*types.CodeDirectory, e
 		return nil, err
 	}
 
-	r.Seek(int64(offset), io.SeekStart)
-	cdData := make([]byte, cd.BlobHeader.Length)
-	if _, err := io.ReadFull(r, cdData); err != nil {
-		return nil, err
-	}
-	cd.CDHash = cdHash(&cd, cdData)
+	cd.CDHash = cdHash(&cd, blobs.data[offset:end])
 
 	if err := readCodeDirectoryData(r, &cd, offset); err != nil {
 		return nil, err
@@ -357,34 +387,39 @@ func hashSize(cd *types.CodeDirectory) uint8 {
 // readCodeDirectoryData reads the data that cd's header fields locate, other
 // than the hash slots. Fields that cd's version lacks are zero.
 func readCodeDirectoryData(r *bytes.Reader, cd *types.CodeDirectory, offset uint32) error {
+	// The sum of two 32-bit offsets can take 33 bits.
+	base := int64(offset)
 	if cd.Header.ScatterOffset > 0 {
-		r.Seek(int64(offset+cd.Header.ScatterOffset), io.SeekStart)
+		start := base + int64(cd.Header.ScatterOffset)
+		r.Seek(start, io.SeekStart)
 		if err := binary.Read(r, binary.BigEndian, &cd.Scatter); err != nil {
-			return fmt.Errorf("failed to read SUPPORTS_SCATTER @ %#x: %v",
-				offset+cd.Header.ScatterOffset, err)
+			return fmt.Errorf("failed to read SUPPORTS_SCATTER @ %#x: %v", start, err)
 		}
 	}
 	var err error
 	if cd.Header.TeamOffset > 0 {
-		cd.TeamID, err = readCString(r, offset+cd.Header.TeamOffset)
+		start := base + int64(cd.Header.TeamOffset)
+		cd.TeamID, err = readCString(r, start)
 		if err != nil {
-			return fmt.Errorf("failed to read SUPPORTS_TEAMID @ %#x: %v",
-				offset+cd.Header.TeamOffset, err)
+			return fmt.Errorf("failed to read SUPPORTS_TEAMID @ %#x: %v", start, err)
 		}
 	}
-	if err := readRuntimeData(r, cd, offset); err != nil {
+	if err := readPreEncryptSlots(r, cd, base); err != nil {
 		return err
 	}
-	cd.ID, err = readCString(r, offset+cd.Header.IdentOffset)
+	if err := readLinkageData(r, cd, base); err != nil {
+		return err
+	}
+	start := base + int64(cd.Header.IdentOffset)
+	cd.ID, err = readCString(r, start)
 	if err != nil {
-		return fmt.Errorf("failed to read CodeDirectory ID at: %d: %v",
-			offset+cd.Header.IdentOffset, err)
+		return fmt.Errorf("failed to read CodeDirectory ID at: %d: %v", start, err)
 	}
 	return nil
 }
 
-func readCString(r *bytes.Reader, offset uint32) (string, error) {
-	r.Seek(int64(offset), io.SeekStart)
+func readCString(r *bytes.Reader, offset int64) (string, error) {
+	r.Seek(offset, io.SeekStart)
 	s, err := bufio.NewReader(r).ReadString('\x00')
 	if err != nil {
 		return "", err
@@ -392,41 +427,52 @@ func readCString(r *bytes.Reader, offset uint32) (string, error) {
 	return strings.Trim(s, "\x00"), nil
 }
 
-// readRuntimeData reads the pre-encryption hashes and linkage data.
-func readRuntimeData(r *bytes.Reader, cd *types.CodeDirectory, offset uint32) error {
+// readPreEncryptSlots reads the pre-encryption hashes of the CodeDirectory at base.
+func readPreEncryptSlots(r *bytes.Reader, cd *types.CodeDirectory, base int64) error {
 	if cd.Header.Version >= types.SUPPORTS_RUNTIME {
 		cd.RuntimeVersion = cd.Header.Runtime.String()
 	}
-	if cd.Header.PreEncryptOffset > 0 {
-		start := offset + cd.Header.PreEncryptOffset
-		r.Seek(int64(start), io.SeekStart)
-		for i := uint8(0); i < uint8(cd.Header.NCodeSlots); i++ {
-			slot := make([]byte, cd.Header.HashSize)
-			if _, err := io.ReadFull(r, slot); err != nil {
-				return fmt.Errorf(
-					"failed to read SUPPORTS_RUNTIME PreEncrypt hash slot #%d @ %#x: %v",
-					i, start+uint32(i)*uint32(cd.Header.HashSize), err)
-			}
-			cd.PreEncryptSlots = append(cd.PreEncryptSlots, slot)
-		}
+	if cd.Header.PreEncryptOffset == 0 {
+		return nil
 	}
-	if cd.Header.LinkageOffset > 0 {
-		r.Seek(int64(offset+cd.Header.LinkageOffset), io.SeekStart)
-		cd.LinkageData = make([]byte, cd.Header.LinkageSize)
-		if _, err := io.ReadFull(r, cd.LinkageData); err != nil {
-			return fmt.Errorf("failed to read SUPPORTS_LINKAGE @ %#x: %v",
-				offset+cd.Header.LinkageOffset, err)
+	start := base + int64(cd.Header.PreEncryptOffset)
+	r.Seek(start, io.SeekStart)
+	for i := uint8(0); i < uint8(cd.Header.NCodeSlots); i++ {
+		slot := make([]byte, cd.Header.HashSize)
+		if _, err := io.ReadFull(r, slot); err != nil {
+			return fmt.Errorf("failed to read SUPPORTS_RUNTIME PreEncrypt hash slot #%d @ %#x: %v",
+				i, start+int64(i)*int64(cd.Header.HashSize), err)
 		}
-		// TODO: what IS linkage
+		cd.PreEncryptSlots = append(cd.PreEncryptSlots, slot)
 	}
 	return nil
+}
+
+// readLinkageData reads the linkage data of the CodeDirectory at base.
+// TODO: what IS linkage
+func readLinkageData(r *bytes.Reader, cd *types.CodeDirectory, base int64) error {
+	if cd.Header.LinkageOffset == 0 {
+		return nil
+	}
+	start := base + int64(cd.Header.LinkageOffset)
+	r.Seek(start, io.SeekStart)
+	if uint64(cd.Header.LinkageSize) > uint64(r.Len()) {
+		return fmt.Errorf(
+			"failed to read SUPPORTS_LINKAGE @ %#x: size %d exceeds the %d bytes left",
+			start, cd.Header.LinkageSize, r.Len())
+	}
+	cd.LinkageData = make([]byte, cd.Header.LinkageSize)
+	_, err := io.ReadFull(r, cd.LinkageData)
+	return err
 }
 
 // readHashSlots reads the special slots and the code slots that follow them.
 // checkHashSlots must have accepted cd.
 func readHashSlots(r *bytes.Reader, cd *types.CodeDirectory, offset uint32) error {
 	hashSize := uint32(cd.Header.HashSize)
-	r.Seek(int64(offset+cd.Header.HashOffset-cd.Header.NSpecialSlots*hashSize), io.SeekStart)
+	start := int64(offset) + int64(cd.Header.HashOffset) -
+		int64(cd.Header.NSpecialSlots)*int64(hashSize)
+	r.Seek(start, io.SeekStart)
 	special, err := readHashes(r, cd.Header.NSpecialSlots, hashSize)
 	if err != nil {
 		return err

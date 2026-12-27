@@ -13,6 +13,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/blacktop/go-macho/internal/saferio"
 	swiftpkg "github.com/blacktop/go-macho/pkg/swift"
 	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/go-macho/types/swift"
@@ -65,160 +66,204 @@ func (f *File) GetSwiftTOC() swift.TOC {
 	return toc
 }
 
+// swiftSection returns a __TEXT section and its data.
+func (f *File) swiftSection(name string) (*types.Section, []byte, error) {
+	sec := f.Section("__TEXT", name)
+	if sec == nil {
+		return nil, nil, fmt.Errorf("MachO has no '%s' section: %w", name, ErrSwiftSectionError)
+	}
+	dat, err := f.swiftSectionData(sec)
+	return sec, dat, err
+}
+
+func (f *File) swiftSectionData(sec *types.Section) ([]byte, error) {
+	dat, err := f.readAddrRange(sec.Addr, sec.Size)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %#x bytes of %s.%s data: %w",
+			sec.Size, sec.Seg, sec.Name, err)
+	}
+	return dat, nil
+}
+
+// swiftRelativePointers decodes section data that is a list of relative pointers.
+func (f *File) swiftRelativePointers(
+	sec *types.Section, dat []byte,
+) []swift.RelativeIndirectablePointer {
+	pointers := make([]swift.RelativeIndirectablePointer, len(dat)/sizeOfInt32)
+	for i := range pointers {
+		pointers[i].Address = sec.Addr + uint64(i)*sizeOfInt32
+		pointers[i].RelOff = int32(f.ByteOrder.Uint32(dat[i*sizeOfInt32:]))
+	}
+	return pointers
+}
+
+// swiftCursor reads the parts of a descriptor, which follow each other.
+type swiftCursor struct {
+	io.ReadSeeker
+	start uint64 // the address of offset 0 in the reader
+}
+
+// newSwiftCursor returns a cursor for a reader that is now at addr.
+func newSwiftCursor(r io.ReadSeeker, addr uint64) swiftCursor {
+	pos, _ := r.Seek(0, io.SeekCurrent)
+	return swiftCursor{r, addr - uint64(pos)}
+}
+
+func (c swiftCursor) addr() uint64 {
+	pos, _ := c.Seek(0, io.SeekCurrent)
+	return c.start + uint64(pos)
+}
+
+// read reads the next part.
+func (c swiftCursor) read(part interface{ Read(io.Reader, uint64) error }) error {
+	return part.Read(c, c.addr())
+}
+
+// checkRecords checks that count records can fit what is left of the reader.
+func (c swiftCursor) checkRecords(count uint32) error {
+	sized, ok := c.ReadSeeker.(interface{ Size() int64 })
+	if !ok {
+		return nil
+	}
+	const minSize = 4 // of any record that has a 32-bit count
+	pos, _ := c.Seek(0, io.SeekCurrent)
+	left := max(sized.Size()-pos, 0)
+	if int64(count) > left/minSize {
+		return fmt.Errorf("%d records of at least %d bytes do not fit the %d bytes left",
+			count, minSize, left)
+	}
+	return nil
+}
+
+// readSwiftRecords reads count records.
+func readSwiftRecords[T any, P interface {
+	*T
+	Read(io.Reader, uint64) error
+}](c swiftCursor, count uint32) ([]T, error) {
+	if err := c.checkRecords(count); err != nil {
+		return nil, err
+	}
+	records := make([]T, 0, saferio.SliceCap[T](uint64(count)))
+	for i := uint32(0); i < count; i++ {
+		var record T
+		if err := c.read(P(&record)); err != nil {
+			return nil, fmt.Errorf("record %d of %d: %w", i, count, err)
+		}
+		records = append(records, record)
+	}
+	return records, nil
+}
+
 // GetSwiftEntry parses the __TEXT.__swift5_entry section
 func (f *File) GetSwiftEntry() (uint64, error) {
-	if sec := f.Section("__TEXT", "__swift5_entry"); sec != nil {
-		off, err := f.vma.GetOffset(sec.Addr)
-		if err != nil {
-			return 0, fmt.Errorf("failed to convert vmaddr: %v", err)
-		}
-		f.cr.Seek(int64(off), io.SeekStart)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return 0, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-		}
-
-		var swiftEntry int32
-		if err := binary.Read(bytes.NewReader(dat), f.ByteOrder, &swiftEntry); err != nil {
-			return 0, fmt.Errorf("failed to read __swift5_entry data: %v", err)
-		}
-
-		return sec.Addr + uint64(swiftEntry), nil
+	sec, dat, err := f.swiftSection("__swift5_entry")
+	if err != nil {
+		return 0, err
 	}
 
-	return 0, fmt.Errorf("MachO has no '__swift5_entry' section: %w", ErrSwiftSectionError)
+	var swiftEntry int32
+	if err := binary.Read(bytes.NewReader(dat), f.ByteOrder, &swiftEntry); err != nil {
+		return 0, fmt.Errorf("failed to read __swift5_entry data: %v", err)
+	}
+
+	return sec.Addr + uint64(swiftEntry), nil
 }
 
 // GetSwiftBuiltinTypes parses all the built-in types in the __TEXT.__swift5_builtin section
 func (f *File) GetSwiftBuiltinTypes() (builtins []swift.BuiltinType, err error) {
-	if sec := f.Section("__TEXT", "__swift5_builtin"); sec != nil {
-		f.cr.SeekToAddr(sec.Addr)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %w", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewReader(dat)
-
-		for {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-
-			var bi swift.BuiltinType
-			err := bi.BuiltinTypeDescriptor.Read(r, sec.Addr+uint64(curr))
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				return nil, fmt.Errorf("failed to read swift builtin type descriptor at address %#x: %w", sec.Addr+uint64(curr), err)
-			}
-
-			bi.Name, err = f.makeSymbolicMangledNameStringRef(bi.TypeName.GetAddress())
-			if err != nil {
-				return nil, fmt.Errorf("failed to read swift builtin type name at address %#x: %w", bi.TypeName.GetAddress(), err)
-			}
-
-			builtins = append(builtins, bi)
-		}
-
-		return builtins, nil
+	sec, dat, err := f.swiftSection("__swift5_builtin")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__swift5_builtin' section: %w", ErrSwiftSectionError)
+	c := newSwiftCursor(bytes.NewReader(dat), sec.Addr)
+
+	for {
+		addr := c.addr()
+
+		var bi swift.BuiltinType
+		err := c.read(&bi.BuiltinTypeDescriptor)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf(
+				"failed to read swift builtin type descriptor at address %#x: %w", addr, err)
+		}
+
+		bi.Name, err = f.makeSymbolicMangledNameStringRef(bi.TypeName.GetAddress())
+		if err != nil {
+			return nil, fmt.Errorf("failed to read swift builtin type name at address %#x: %w",
+				bi.TypeName.GetAddress(), err)
+		}
+
+		builtins = append(builtins, bi)
+	}
+
+	return builtins, nil
 }
 
 // GetSwiftReflectionStrings parses all the reflection strings in the __TEXT.__swift5_reflstr section
 func (f *File) GetSwiftReflectionStrings() (map[uint64]string, error) {
-	reflStrings := make(map[uint64]string)
-	if sec := f.Section("__TEXT", "__swift5_reflstr"); sec != nil {
-		off, err := f.vma.GetOffset(sec.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert vmaddr: %w", err)
-		}
-		f.cr.Seek(int64(off), io.SeekStart)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %w", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewBuffer(dat)
-
-		for {
-			s, err := r.ReadString('\x00')
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				return nil, fmt.Errorf("failed to read swift reflection string: %w", err)
-			}
-
-			if len(strings.Trim(s, "\x00")) > 0 {
-				reflStrings[sec.Addr+(sec.Size-uint64(r.Len()+len(s)))] = strings.Trim(s, "\x00")
-			}
-		}
-
-		return reflStrings, nil
+	sec, dat, err := f.swiftSection("__swift5_reflstr")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__swift5_reflstr' section: %w", ErrSwiftSectionError)
+	reflStrings := make(map[uint64]string)
+	addr := sec.Addr
+	for {
+		s, rest, ok := bytes.Cut(dat, []byte{0})
+		if !ok {
+			return reflStrings, nil
+		}
+		if len(s) > 0 {
+			reflStrings[addr] = string(s)
+		}
+		addr += uint64(len(s)) + 1
+		dat = rest
+	}
 }
 
 // GetSwiftFields parses all the fields in the __TEXT.__swift5_fields section
 func (f *File) GetSwiftFields() (fields []swift.Field, err error) {
-	if sec := f.Section("__TEXT", "__swift5_fieldmd"); sec != nil {
-		off, err := f.vma.GetOffset(sec.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert vmaddr: %v", err)
-		}
-
-		f.cr.Seek(int64(off), io.SeekStart)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewReader(dat)
-
-		// read field descriptors
-		for {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-
-			field, err := f.readField(r, sec.Addr+uint64(curr))
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				return nil, fmt.Errorf("failed to read swift field at address %#x: %w", sec.Addr+uint64(curr), err)
-			}
-
-			fields = append(fields, *field)
-		}
-
-		return fields, nil
+	sec, dat, err := f.swiftSection("__swift5_fieldmd")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__swift5_fieldmd' section: %w", ErrSwiftSectionError)
+	c := newSwiftCursor(bytes.NewReader(dat), sec.Addr)
+
+	// read field descriptors
+	for {
+		addr := c.addr()
+
+		field, err := f.readField(c.ReadSeeker, addr)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("failed to read swift field at address %#x: %w", addr, err)
+		}
+
+		fields = append(fields, *field)
+	}
+
+	return fields, nil
 }
 
 func (f *File) readField(r io.ReadSeeker, addr uint64) (field *swift.Field, err error) {
-	off, _ := r.Seek(0, io.SeekCurrent) // save offset
+	c := newSwiftCursor(r, addr)
 
 	field = &swift.Field{Address: addr}
 
-	if err := field.FieldDescriptor.Read(r, addr); err != nil {
+	if err := c.read(&field.FieldDescriptor); err != nil {
 		return nil, fmt.Errorf("failed to read swift field descriptor string: %w", err)
 	}
 
-	field.Records = make([]swift.FieldRecord, field.NumFields)
-
-	for i := 0; i < int(field.NumFields); i++ {
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := field.Records[i].FieldRecordDescriptor.Read(r, field.Address+uint64(curr-off)); err != nil {
-			return nil, fmt.Errorf("failed to read swift FieldRecordDescriptor: %v", err)
-		}
+	field.Records, err = readSwiftRecords[swift.FieldRecord](c, field.NumFields)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read swift FieldRecordDescriptor: %v", err)
 	}
 
 	if field.MangledTypeNameOffset.IsSet() {
@@ -235,18 +280,8 @@ func (f *File) readField(r io.ReadSeeker, addr uint64) (field *swift.Field, err 
 		}
 	}
 
-	for idx, rec := range field.Records {
-		field.Records[idx].Name, err = f.GetCString(rec.FieldNameOffset.GetAddress())
-		if err != nil {
-			return nil, fmt.Errorf("failed to read swift field record name cstring: %w", err)
-		}
-
-		if rec.MangledTypeNameOffset.IsSet() {
-			field.Records[idx].MangledType, err = f.makeSymbolicMangledNameStringRef(rec.MangledTypeNameOffset.GetAddress())
-			if err != nil {
-				return nil, fmt.Errorf("failed to read swift field record mangled type name; %w", err)
-			}
-		}
+	if err := f.resolveFieldRecords(field.Records); err != nil {
+		return nil, err
 	}
 
 	f.swift[field.Address] = field // cache field
@@ -254,376 +289,352 @@ func (f *File) readField(r io.ReadSeeker, addr uint64) (field *swift.Field, err 
 	return field, nil
 }
 
+func (f *File) resolveFieldRecords(records []swift.FieldRecord) (err error) {
+	for idx, rec := range records {
+		records[idx].Name, err = f.GetCString(rec.FieldNameOffset.GetAddress())
+		if err != nil {
+			return fmt.Errorf("failed to read swift field record name cstring: %w", err)
+		}
+
+		if rec.MangledTypeNameOffset.IsSet() {
+			records[idx].MangledType, err = f.makeSymbolicMangledNameStringRef(
+				rec.MangledTypeNameOffset.GetAddress())
+			if err != nil {
+				return fmt.Errorf("failed to read swift field record mangled type name; %w", err)
+			}
+		}
+	}
+	return nil
+}
+
 // GetSwiftAssociatedTypes parses all the associated types in the __TEXT.__swift5_assocty section
 func (f *File) GetSwiftAssociatedTypes() (asstypes []swift.AssociatedType, err error) {
-	if sec := f.Section("__TEXT", "__swift5_assocty"); sec != nil {
-		f.cr.SeekToAddr(sec.Addr)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %w", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewReader(dat)
-
-		for {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-
-			atyp := swift.AssociatedType{
-				Address: sec.Addr + uint64(curr),
-			}
-
-			err = atyp.AssociatedTypeDescriptor.Read(r, sec.Addr+uint64(curr))
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				return nil, fmt.Errorf("failed to read swift AssociatedTypeDescriptor: %w", err)
-			}
-
-			atyp.TypeRecords = make([]swift.ATRecordType, atyp.NumAssociatedTypes)
-			for i := uint32(0); i < atyp.NumAssociatedTypes; i++ {
-				curr, _ = r.Seek(0, io.SeekCurrent)
-				if err := atyp.TypeRecords[i].AssociatedTypeRecord.Read(r, sec.Addr+uint64(curr)); err != nil {
-					return nil, fmt.Errorf("failed to read AssociatedTypeRecord: %w", err)
-				}
-			}
-
-			atyp.ConformingTypeName, err = f.makeSymbolicMangledNameStringRef(atyp.ConformingTypeNameOffset.GetAddress())
-			if err != nil {
-				return nil, fmt.Errorf("failed to read conforming type for associated type at addr %#x: %v", atyp.ConformingTypeNameOffset.GetAddress(), err)
-			}
-
-			atyp.ProtocolTypeName, err = f.makeSymbolicMangledNameStringRef(atyp.ProtocolTypeNameOffset.GetAddress())
-			if err != nil {
-				return nil, fmt.Errorf("failed to read swift assocated type protocol type name at addr %#x: %v", atyp.ProtocolTypeNameOffset.GetAddress(), err)
-			}
-
-			for idx, rec := range atyp.TypeRecords {
-				atyp.TypeRecords[idx].Name, err = f.GetCString(rec.NameOffset.GetAddress())
-				if err != nil {
-					return nil, fmt.Errorf("failed to read associated type record name: %w", err)
-				}
-				atyp.TypeRecords[idx].SubstitutedTypeName, err = f.makeSymbolicMangledNameStringRef(rec.SubstitutedTypeNameOffset.GetAddress())
-				if err != nil {
-					return nil, fmt.Errorf("failed to read associated type substituted type name: %w", err)
-				}
-			}
-
-			asstypes = append(asstypes, atyp)
-		}
-
-		return asstypes, nil
+	sec, dat, err := f.swiftSection("__swift5_assocty")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__swift5_assocty' section: %w", ErrSwiftSectionError)
+	c := newSwiftCursor(bytes.NewReader(dat), sec.Addr)
+
+	for {
+		atyp := swift.AssociatedType{Address: c.addr()}
+
+		if err := c.read(&atyp.AssociatedTypeDescriptor); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("failed to read swift AssociatedTypeDescriptor: %w", err)
+		}
+
+		atyp.TypeRecords, err = readSwiftRecords[swift.ATRecordType](c, atyp.NumAssociatedTypes)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read AssociatedTypeRecord: %w", err)
+		}
+
+		if err := f.resolveAssociatedType(&atyp); err != nil {
+			return nil, err
+		}
+
+		asstypes = append(asstypes, atyp)
+	}
+
+	return asstypes, nil
+}
+
+func (f *File) resolveAssociatedType(atyp *swift.AssociatedType) (err error) {
+	atyp.ConformingTypeName, err = f.makeSymbolicMangledNameStringRef(
+		atyp.ConformingTypeNameOffset.GetAddress())
+	if err != nil {
+		return fmt.Errorf("failed to read conforming type for associated type at addr %#x: %v",
+			atyp.ConformingTypeNameOffset.GetAddress(), err)
+	}
+
+	atyp.ProtocolTypeName, err = f.makeSymbolicMangledNameStringRef(
+		atyp.ProtocolTypeNameOffset.GetAddress())
+	if err != nil {
+		return fmt.Errorf("failed to read swift assocated type protocol type name at addr %#x: %v",
+			atyp.ProtocolTypeNameOffset.GetAddress(), err)
+	}
+
+	for idx, rec := range atyp.TypeRecords {
+		atyp.TypeRecords[idx].Name, err = f.GetCString(rec.NameOffset.GetAddress())
+		if err != nil {
+			return fmt.Errorf("failed to read associated type record name: %w", err)
+		}
+		atyp.TypeRecords[idx].SubstitutedTypeName, err = f.makeSymbolicMangledNameStringRef(
+			rec.SubstitutedTypeNameOffset.GetAddress())
+		if err != nil {
+			return fmt.Errorf("failed to read associated type substituted type name: %w", err)
+		}
+	}
+	return nil
 }
 
 // GetSwiftProtocols parses all the protocols in the __TEXT.__swift5_protos section
 func (f *File) GetSwiftProtocols() (protos []swift.Protocol, err error) {
-	if sec := f.Section("__TEXT", "__swift5_protos"); sec != nil {
-		f.cr.SeekToAddr(sec.Addr)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %w", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewReader(dat)
-
-		relOffsets := make([]swift.RelativeIndirectablePointer, len(dat)/sizeOfInt32)
-		for i := 0; i < len(dat)/sizeOfInt32; i++ {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			relOffsets[i].Address = sec.Addr + uint64(curr)
-			if err := binary.Read(r, f.ByteOrder, &relOffsets[i].RelOff); err != nil {
-				return nil, fmt.Errorf("failed to read relative offsets: %v", err)
-			}
-		}
-
-		for _, relOff := range relOffsets {
-			addr, err := relOff.GetAddress(f.GetPointerAtAddress)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get swift protocol address from relative indirectable pointer: %v", err)
-			}
-
-			if typ, ok := f.swift[addr]; ok { // check cache
-				if typ, ok := typ.(*swift.Type); ok {
-					if typ.Kind == swift.CDKindProtocol {
-						protos = append(protos, typ.Type.(swift.Protocol))
-					}
-				}
-			} else {
-				if err := f.cr.SeekToAddr(addr); err != nil {
-					return nil, fmt.Errorf("failed to seek to swift protocol address %#x: %v", addr, err)
-				}
-
-				proto, err := f.parseProtocol(f.cr, &swift.Type{Address: addr})
-				if err != nil {
-					return nil, fmt.Errorf("failed to read swift protocol at address %#x: %w", addr, err)
-				}
-
-				protos = append(protos, *proto)
-			}
-		}
-
-		return protos, nil
+	sec, dat, err := f.swiftSection("__swift5_protos")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__swift5_protos' section: %w", ErrSwiftSectionError)
+	for _, relOff := range f.swiftRelativePointers(sec, dat) {
+		addr, err := relOff.GetAddress(f.GetPointerAtAddress)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"failed to get swift protocol address from relative indirectable pointer: %v", err)
+		}
+
+		proto, err := f.protocolAtAddress(addr)
+		if err != nil {
+			return nil, err
+		}
+		if proto != nil {
+			protos = append(protos, *proto)
+		}
+	}
+
+	return protos, nil
+}
+
+// protocolAtAddress returns the protocol at addr, or nil if something else was
+// already read there.
+func (f *File) protocolAtAddress(addr uint64) (*swift.Protocol, error) {
+	if cached, ok := f.swift[addr]; ok {
+		if typ, ok := cached.(*swift.Type); ok && typ.Kind == swift.CDKindProtocol {
+			proto := typ.Type.(swift.Protocol)
+			return &proto, nil
+		}
+		return nil, nil
+	}
+	r, err := f.swiftReader(addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read swift protocol: %w", err)
+	}
+	proto, err := f.parseProtocol(r, &swift.Type{Address: addr})
+	if err != nil {
+		return nil, fmt.Errorf("failed to read swift protocol at address %#x: %w", addr, err)
+	}
+	return proto, nil
 }
 
 // GetSwiftProtocolConformances parses all the protocol conformances in the __TEXT.__swift5_proto section
 func (f *File) GetSwiftProtocolConformances() (protoConfDescs []swift.ConformanceDescriptor, err error) {
-	if sec := f.Section("__TEXT", "__swift5_proto"); sec != nil {
-		f.cr.SeekToAddr(sec.Addr)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %w", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewReader(dat)
-
-		relOffsets := make([]swift.RelativeIndirectablePointer, len(dat)/sizeOfInt32)
-		for i := 0; i < len(dat)/sizeOfInt32; i++ {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			relOffsets[i].Address = sec.Addr + uint64(curr)
-			if err := binary.Read(r, f.ByteOrder, &relOffsets[i].RelOff); err != nil {
-				return nil, fmt.Errorf("failed to read relative offsets: %v", err)
-			}
-		}
-
-		for _, relOff := range relOffsets {
-			addr, err := relOff.GetAddress(f.GetPointerAtAddress)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get swift protocol conformance address from relative indirectable pointer: %v", err)
-			}
-
-			if err := f.cr.SeekToAddr(addr); err != nil {
-				return nil, fmt.Errorf("failed to seek to swift protocol conformance address %#x: %v", addr, err)
-			}
-
-			pcd, err := f.readProtocolConformance(f.cr, addr)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read swift protocol conformance at address %#x: %w", addr, err)
-			}
-			protoConfDescs = append(protoConfDescs, *pcd)
-		}
-
-		return protoConfDescs, nil
+	sec, dat, err := f.swiftSection("__swift5_proto")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__swift5_proto' section: %w", ErrSwiftSectionError)
+	for _, relOff := range f.swiftRelativePointers(sec, dat) {
+		addr, err := relOff.GetAddress(f.GetPointerAtAddress)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"failed to get swift protocol conformance address "+
+					"from relative indirectable pointer: %v", err)
+		}
+
+		if err := f.cr.SeekToAddr(addr); err != nil {
+			return nil, fmt.Errorf("failed to seek to swift protocol conformance address %#x: %v",
+				addr, err)
+		}
+
+		pcd, err := f.readProtocolConformance(f.cr, addr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read swift protocol conformance at address %#x: %w",
+				addr, err)
+		}
+		protoConfDescs = append(protoConfDescs, *pcd)
+	}
+
+	return protoConfDescs, nil
 }
 
 // GetSwiftClosures parses all the closure context objects in the __TEXT.__swift5_capture section
 func (f *File) GetSwiftClosures() (closures []swift.Capture, err error) {
-	if sec := f.Section("__TEXT", "__swift5_capture"); sec != nil {
-		f.cr.SeekToAddr(sec.Addr)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewReader(dat)
-
-		for {
-			off, _ := r.Seek(0, io.SeekCurrent)
-
-			capture := swift.Capture{Address: sec.Addr + uint64(off)}
-
-			if err := binary.Read(r, f.ByteOrder, &capture.CaptureDescriptor); err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				return nil, fmt.Errorf("failed to read swift %T: %w", capture.CaptureDescriptor, err)
-			}
-
-			if capture.NumCaptureTypes > 0 {
-				capture.CaptureTypes = make([]swift.CaptureType, capture.NumCaptureTypes)
-				for i := uint32(0); i < capture.NumCaptureTypes; i++ {
-					curr, _ := r.Seek(0, io.SeekCurrent)
-					if err := capture.CaptureTypes[i].CaptureTypeRecord.Read(r, capture.Address+uint64(curr-off)); err != nil {
-						return nil, fmt.Errorf("failed to read swift %T: %v", capture.CaptureTypes[i].CaptureTypeRecord, err)
-					}
-				}
-				for idx, ctype := range capture.CaptureTypes {
-					capture.CaptureTypes[idx].TypeName, err = f.makeSymbolicMangledNameStringRef(ctype.MangledTypeName.GetAddress())
-					if err != nil {
-						return nil, fmt.Errorf("failed to read mangled type name at address %#x: %v", ctype.MangledTypeName.GetAddress(), err)
-					}
-				}
-			}
-
-			if capture.NumMetadataSources > 0 {
-				capture.MetadataSources = make([]swift.MetadataSource, capture.NumMetadataSources)
-				for i := uint32(0); i < capture.NumMetadataSources; i++ {
-					curr, _ := r.Seek(0, io.SeekCurrent)
-					if err := capture.MetadataSources[i].MetadataSourceRecord.Read(r, capture.Address+uint64(curr-off)); err != nil {
-						return nil, fmt.Errorf("failed to read swift %T: %v", capture.MetadataSources[i].MetadataSourceRecord, err)
-					}
-				}
-				for idx, msrc := range capture.MetadataSources {
-					capture.MetadataSources[idx].MangledType, err = f.makeSymbolicMangledNameStringRef(msrc.MangledTypeNameOff.GetAddress())
-					if err != nil {
-						return nil, fmt.Errorf("failed to read mangled type name at address %#x: %v", msrc.MangledTypeNameOff.GetAddress(), err)
-					}
-					capture.MetadataSources[idx].MangledMetadataSource, err = f.makeSymbolicMangledNameStringRef(msrc.MangledMetadataSourceOff.GetAddress())
-					if err != nil {
-						return nil, fmt.Errorf("failed to read mangled metadata source at address %#x: %v", msrc.MangledMetadataSourceOff.GetAddress(), err)
-					}
-				}
-			}
-
-			// if capture.NumBindings > 0 {
-			// 	capture.Bindings = make([]swift.NecessaryBindings, capture.NumBindings)
-			// 	for i := uint32(0); i < capture.NumBindings; i++ {
-			// 		curr, _ := r.Seek(0, io.SeekCurrent)
-			// 		if err := capture.Bindings[i].Read(r, capture.Address+uint64(curr-off)); err != nil {
-			// 			return nil, fmt.Errorf("failed to read swift %T: %v", capture.Bindings[i], err)
-			// 		}
-			// 	}
-			// }
-
-			closures = append(closures, capture)
-		}
-
-		return closures, nil
+	sec, dat, err := f.swiftSection("__swift5_capture")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__swift5_capture' section: %w", ErrSwiftSectionError)
+	c := newSwiftCursor(bytes.NewReader(dat), sec.Addr)
+
+	for {
+		capture := swift.Capture{Address: c.addr()}
+
+		if err := binary.Read(c, f.ByteOrder, &capture.CaptureDescriptor); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("failed to read swift %T: %w", capture.CaptureDescriptor, err)
+		}
+
+		if err := f.readCaptureTypes(c, &capture); err != nil {
+			return nil, err
+		}
+		if err := f.readMetadataSources(c, &capture); err != nil {
+			return nil, err
+		}
+
+		// TODO: read the NumBindings NecessaryBindings
+
+		closures = append(closures, capture)
+	}
+
+	return closures, nil
+}
+
+func (f *File) readCaptureTypes(c swiftCursor, capture *swift.Capture) (err error) {
+	if capture.NumCaptureTypes == 0 {
+		return nil
+	}
+	capture.CaptureTypes, err = readSwiftRecords[swift.CaptureType](c, capture.NumCaptureTypes)
+	if err != nil {
+		return fmt.Errorf("failed to read swift %T: %v", swift.CaptureTypeRecord{}, err)
+	}
+	for idx, ctype := range capture.CaptureTypes {
+		capture.CaptureTypes[idx].TypeName, err = f.makeSymbolicMangledNameStringRef(
+			ctype.MangledTypeName.GetAddress())
+		if err != nil {
+			return fmt.Errorf("failed to read mangled type name at address %#x: %v",
+				ctype.MangledTypeName.GetAddress(), err)
+		}
+	}
+	return nil
+}
+
+func (f *File) readMetadataSources(c swiftCursor, capture *swift.Capture) (err error) {
+	if capture.NumMetadataSources == 0 {
+		return nil
+	}
+	capture.MetadataSources, err = readSwiftRecords[swift.MetadataSource](
+		c, capture.NumMetadataSources)
+	if err != nil {
+		return fmt.Errorf("failed to read swift %T: %v", swift.MetadataSourceRecord{}, err)
+	}
+	for idx, msrc := range capture.MetadataSources {
+		source := &capture.MetadataSources[idx]
+		source.MangledType, err = f.makeSymbolicMangledNameStringRef(
+			msrc.MangledTypeNameOff.GetAddress())
+		if err != nil {
+			return fmt.Errorf("failed to read mangled type name at address %#x: %v",
+				msrc.MangledTypeNameOff.GetAddress(), err)
+		}
+		source.MangledMetadataSource, err = f.makeSymbolicMangledNameStringRef(
+			msrc.MangledMetadataSourceOff.GetAddress())
+		if err != nil {
+			return fmt.Errorf("failed to read mangled metadata source at address %#x: %v",
+				msrc.MangledMetadataSourceOff.GetAddress(), err)
+		}
+	}
+	return nil
 }
 
 // GetSwiftDynamicReplacementInfo parses the __TEXT.__swift5_replace section
 func (f *File) GetSwiftDynamicReplacementInfo() (*swift.AutomaticDynamicReplacements, error) {
-	if sec := f.Section("__TEXT", "__swift5_replace"); sec != nil {
-		off, err := f.vma.GetOffset(sec.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert vmaddr: %v", err)
-		}
-		f.cr.Seek(int64(off), io.SeekStart)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-		}
-
-		var rep swift.AutomaticDynamicReplacements
-		if err := binary.Read(bytes.NewReader(dat), f.ByteOrder, &rep); err != nil {
-			return nil, fmt.Errorf("failed to read %T: %v", rep, err)
-		}
-
-		f.cr.Seek(int64(off)+int64(sizeOfInt32*2)+int64(rep.ReplacementScope), io.SeekStart)
-
-		var rscope swift.DynamicReplacementScope
-		if err := binary.Read(f.cr, f.ByteOrder, &rscope); err != nil {
-			return nil, fmt.Errorf("failed to read %T: %v", rscope, err)
-		}
-
-		return &rep, nil
+	sec, dat, err := f.swiftSection("__swift5_replace")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__swift5_replace' section: %w", ErrSwiftSectionError)
+	var rep swift.AutomaticDynamicReplacements
+	if err := binary.Read(bytes.NewReader(dat), f.ByteOrder, &rep); err != nil {
+		return nil, fmt.Errorf("failed to read %T: %v", rep, err)
+	}
+
+	off, err := f.vma.GetOffset(sec.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert vmaddr: %v", err)
+	}
+	f.cr.Seek(int64(off)+int64(sizeOfInt32*2)+int64(rep.ReplacementScope), io.SeekStart)
+
+	var rscope swift.DynamicReplacementScope
+	if err := binary.Read(f.cr, f.ByteOrder, &rscope); err != nil {
+		return nil, fmt.Errorf("failed to read %T: %v", rscope, err)
+	}
+
+	return &rep, nil
 }
 
 // GetSwiftDynamicReplacementInfoForOpaqueTypes parses the __TEXT.__swift5_replac2 section
 func (f *File) GetSwiftDynamicReplacementInfoForOpaqueTypes() (*swift.AutomaticDynamicReplacementsSome, error) {
-	if sec := f.Section("__TEXT", "__swift5_replac2"); sec != nil {
-		off, err := f.vma.GetOffset(sec.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert vmaddr: %v", err)
-		}
-		f.cr.Seek(int64(off), io.SeekStart)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewReader(dat)
-		var rep2 swift.AutomaticDynamicReplacementsSome
-		if err := binary.Read(r, f.ByteOrder, &rep2.Flags); err != nil {
-			return nil, fmt.Errorf("failed to read %T: %v", rep2.Flags, err)
-		}
-		if err := binary.Read(r, f.ByteOrder, &rep2.NumReplacements); err != nil {
-			return nil, fmt.Errorf("failed to read %T: %v", rep2.NumReplacements, err)
-		}
-		size := uint64(binary.Size(swift.DynamicReplacementSomeDescriptor{}))
-		if uint64(rep2.NumReplacements)*size > uint64(r.Len()) {
-			return nil, fmt.Errorf("%s.%s declares %d replacements but has only %d bytes for them",
-				sec.Seg, sec.Name, rep2.NumReplacements, r.Len())
-		}
-		rep2.Replacements = make([]swift.DynamicReplacementSomeDescriptor, rep2.NumReplacements)
-		if err := binary.Read(r, f.ByteOrder, &rep2.Replacements); err != nil {
-			return nil, fmt.Errorf("failed to read %T: %v", rep2.Replacements, err)
-		}
-
-		return &rep2, nil
+	sec, dat, err := f.swiftSection("__swift5_replac2")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__swift5_replac2' section: %w", ErrSwiftSectionError)
+	r := bytes.NewReader(dat)
+	var rep2 swift.AutomaticDynamicReplacementsSome
+	if err := binary.Read(r, f.ByteOrder, &rep2.Flags); err != nil {
+		return nil, fmt.Errorf("failed to read %T: %v", rep2.Flags, err)
+	}
+	if err := binary.Read(r, f.ByteOrder, &rep2.NumReplacements); err != nil {
+		return nil, fmt.Errorf("failed to read %T: %v", rep2.NumReplacements, err)
+	}
+	size := uint64(binary.Size(swift.DynamicReplacementSomeDescriptor{}))
+	if uint64(rep2.NumReplacements)*size > uint64(r.Len()) {
+		return nil, fmt.Errorf("%s.%s declares %d replacements but has only %d bytes for them",
+			sec.Seg, sec.Name, rep2.NumReplacements, r.Len())
+	}
+	rep2.Replacements = make([]swift.DynamicReplacementSomeDescriptor, rep2.NumReplacements)
+	if err := binary.Read(r, f.ByteOrder, &rep2.Replacements); err != nil {
+		return nil, fmt.Errorf("failed to read %T: %v", rep2.Replacements, err)
+	}
+
+	return &rep2, nil
 }
 
 // GetSwiftAccessibleFunctions parses the __TEXT.__swift5_acfuncs section
 func (f *File) GetSwiftAccessibleFunctions() (funcs []swift.AccessibleFunction, err error) {
-	if sec := f.Section("__TEXT", "__swift5_acfuncs"); sec != nil {
-		off, err := f.vma.GetOffset(sec.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert vmaddr: %v", err)
-		}
-		f.cr.Seek(int64(off), io.SeekStart)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewReader(dat)
-
-		for {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			var afr swift.TargetAccessibleFunctionRecord
-			if err := afr.Read(r, sec.Addr+uint64(curr)); err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				return nil, fmt.Errorf("failed to read swift %T: %w", afr, err)
-			}
-
-			name := ""
-			if afr.Name.IsSet() {
-				if s, err := f.GetCString(afr.Name.GetAddress()); err == nil {
-					name = f.demangleSwiftString(s)
-				} else {
-					name = fmt.Sprintf("(name %#x)", afr.Name.GetAddress())
-				}
-			}
-
-			functionType := ""
-			if afr.FunctionType.IsSet() {
-				if s, err := f.makeSymbolicMangledNameStringRef(afr.FunctionType.GetAddress()); err == nil {
-					functionType = f.demangleSwiftString(s)
-				} else if raw, err := f.GetCString(afr.FunctionType.GetAddress()); err == nil {
-					functionType = f.demangleSwiftString(raw)
-				} else {
-					functionType = fmt.Sprintf("(type %#x)", afr.FunctionType.GetAddress())
-				}
-			}
-
-			funcs = append(funcs, swift.AccessibleFunction{
-				Name:               name,
-				FunctionType:       functionType,
-				FunctionAddress:    afr.Function.GetAddress(),
-				GenericEnvironment: afr.GenericEnvironment.GetAddress(),
-				Flags:              afr.Flags,
-			})
-		}
-
-		return funcs, nil
+	sec, dat, err := f.swiftSection("__swift5_acfuncs")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__swift5_acfuncs' section: %w", ErrSwiftSectionError)
+	c := newSwiftCursor(bytes.NewReader(dat), sec.Addr)
+
+	for {
+		var afr swift.TargetAccessibleFunctionRecord
+		if err := c.read(&afr); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("failed to read swift %T: %w", afr, err)
+		}
+
+		funcs = append(funcs, swift.AccessibleFunction{
+			Name:               f.accessibleFunctionName(&afr),
+			FunctionType:       f.accessibleFunctionType(&afr),
+			FunctionAddress:    afr.Function.GetAddress(),
+			GenericEnvironment: afr.GenericEnvironment.GetAddress(),
+			Flags:              afr.Flags,
+		})
+	}
+
+	return funcs, nil
+}
+
+func (f *File) accessibleFunctionName(afr *swift.TargetAccessibleFunctionRecord) string {
+	if !afr.Name.IsSet() {
+		return ""
+	}
+	s, err := f.GetCString(afr.Name.GetAddress())
+	if err != nil {
+		return fmt.Sprintf("(name %#x)", afr.Name.GetAddress())
+	}
+	return f.demangleSwiftString(s)
+}
+
+func (f *File) accessibleFunctionType(afr *swift.TargetAccessibleFunctionRecord) string {
+	if !afr.FunctionType.IsSet() {
+		return ""
+	}
+	addr := afr.FunctionType.GetAddress()
+	if s, err := f.makeSymbolicMangledNameStringRef(addr); err == nil {
+		return f.demangleSwiftString(s)
+	}
+	if raw, err := f.GetCString(addr); err == nil {
+		return f.demangleSwiftString(raw)
+	}
+	return fmt.Sprintf("(type %#x)", addr)
 }
 
 // GetSwiftTypeRefs parses all the type references in the __TEXT.__swift5_typeref section.
@@ -725,124 +736,104 @@ func (f *File) swiftTypeRefRecordSize(addr, maxSize uint64) (uint64, bool, error
 
 // GetSwiftMultiPayloadEnums TODO: finish me
 func (f *File) GetSwiftMultiPayloadEnums() (mpenums []swift.MultiPayloadEnum, err error) {
-	if sec := f.Section("__TEXT", "__swift5_mpenum"); sec != nil {
-		off, err := f.vma.GetOffset(sec.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert vmaddr: %v", err)
-		}
-		f.cr.Seek(int64(off), io.SeekStart)
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewReader(dat)
-
-		for {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-
-			var mpenum swift.MultiPayloadEnumDescriptor
-			if err := binary.Read(r, f.ByteOrder, &mpenum.TypeName); err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				return nil, fmt.Errorf("failed to read %T: %w", mpenum, err)
-			}
-
-			var sizeFlags swift.MultiPayloadEnumSizeAndFlags
-			if err := binary.Read(r, f.ByteOrder, &sizeFlags); err != nil {
-				return nil, fmt.Errorf("failed to read %T: %w", sizeFlags, err)
-			}
-
-			if sizeFlags.UsesPayloadSpareBits() {
-				var psbmask swift.MultiPayloadEnumPayloadSpareBitMaskByteCount
-				if err := binary.Read(r, f.ByteOrder, &psbmask); err != nil {
-					return nil, fmt.Errorf("failed to read %T: %w", psbmask, err)
-				}
-				r.Seek(-int64(binary.Size(sizeFlags)+binary.Size(psbmask)), io.SeekCurrent) // rewind
-			} else {
-				r.Seek(-int64(binary.Size(sizeFlags)), io.SeekCurrent) // rewind
-			}
-
-			mpenum.Contents = make([]uint32, sizeFlags.Size())
-			// mpenumFlags = sizeFlags & 0xffff
-			if err := binary.Read(r, f.ByteOrder, &mpenum.Contents); err != nil {
-				return nil, fmt.Errorf("failed to read mpenum contents: %w", err)
-			}
-
-			// TODO: understand and use the large bit-mask
-
-			addr := int64(sec.Addr) + int64(curr) + int64(mpenum.TypeName)
-			name, err := f.makeSymbolicMangledNameStringRef(uint64(addr))
-			if err != nil {
-				return nil, fmt.Errorf("failed to read mangled type name @ %#x: %v", addr, err)
-			}
-
-			mpenums = append(mpenums, swift.MultiPayloadEnum{
-				Address:  sec.Addr + uint64(curr),
-				Type:     name,
-				Contents: mpenum.Contents,
-			})
-		}
-
-		return mpenums, nil
+	sec, dat, err := f.swiftSection("__swift5_mpenum")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__swift5_mpenum' section: %w", ErrSwiftSectionError)
+	r := bytes.NewReader(dat)
+
+	for {
+		addr := sec.Addr + uint64(len(dat)-r.Len())
+
+		var mpenum swift.MultiPayloadEnumDescriptor
+		if err := binary.Read(r, f.ByteOrder, &mpenum.TypeName); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("failed to read %T: %w", mpenum, err)
+		}
+
+		mpenum.Contents, err = f.readMultiPayloadEnumContents(r)
+		if err != nil {
+			return nil, err
+		}
+
+		// TODO: understand and use the large bit-mask
+
+		nameAddr := addr + uint64(mpenum.TypeName)
+		name, err := f.makeSymbolicMangledNameStringRef(nameAddr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read mangled type name @ %#x: %v", nameAddr, err)
+		}
+
+		mpenums = append(mpenums, swift.MultiPayloadEnum{
+			Address:  addr,
+			Type:     name,
+			Contents: mpenum.Contents,
+		})
+	}
+
+	return mpenums, nil
+}
+
+// readMultiPayloadEnumContents reads the words of a descriptor after its type
+// name. The first one has their number, and the second one describes the spare
+// bits mask if there is one.
+func (f *File) readMultiPayloadEnumContents(r *bytes.Reader) ([]uint32, error) {
+	var sizeFlags swift.MultiPayloadEnumSizeAndFlags
+	if err := binary.Read(r, f.ByteOrder, &sizeFlags); err != nil {
+		return nil, fmt.Errorf("failed to read %T: %w", sizeFlags, err)
+	}
+	var psbmask swift.MultiPayloadEnumPayloadSpareBitMaskByteCount
+	if sizeFlags.UsesPayloadSpareBits() && r.Len() < binary.Size(psbmask) {
+		return nil, fmt.Errorf("failed to read %T: %w", psbmask, io.ErrUnexpectedEOF)
+	}
+	r.Seek(-int64(binary.Size(sizeFlags)), io.SeekCurrent) // rewind
+
+	if size := uint64(sizeFlags.Size()) * sizeOfInt32; size > uint64(r.Len()) {
+		return nil, fmt.Errorf("failed to read mpenum contents: "+
+			"%d words take %d bytes but the section has %d left", sizeFlags.Size(), size, r.Len())
+	}
+	contents := make([]uint32, sizeFlags.Size())
+	if err := binary.Read(r, f.ByteOrder, &contents); err != nil {
+		return nil, fmt.Errorf("failed to read mpenum contents: %w", err)
+	}
+	return contents, nil
 }
 
 // GetSwiftColocateTypeDescriptors parses all the colocated type descriptors in the __TEXT.__constg_swiftt section
 func (f *File) GetSwiftColocateTypeDescriptors() ([]swift.Type, error) {
-	if sec := f.Section("__TEXT", "__constg_swiftt"); sec != nil {
-		var typs []swift.Type
-
-		off, err := f.vma.GetOffset(sec.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert vmaddr: %w", err)
-		}
-
-		if _, err := f.cr.Seek(int64(off), io.SeekStart); err != nil {
-			return nil, fmt.Errorf("failed to seek to colocated type descriptors: %w", err)
-		}
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %w", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewReader(dat)
-
-		for r.Len() > 0 {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			if uint64(curr) > ^uint64(0)-sec.Addr {
-				return nil, fmt.Errorf("swift colocated type address overflows")
-			}
-
-			typ, err := f.readType(r, sec.Addr+uint64(curr))
-			if err != nil {
-				return nil, fmt.Errorf("failed to read swift colocate type at address %#x: %w",
-					sec.Addr+uint64(curr), err)
-			}
-
-			typs = append(typs, *typ)
-			end, _ := r.Seek(0, io.SeekCurrent)
-			if end <= curr || end > int64(len(dat)) || uint64(end) > ^uint64(0)-sec.Addr {
-				return nil, fmt.Errorf("invalid swift colocated type size at %#x", typ.Address)
-			}
-			padding := int64(-(sec.Addr + uint64(end)) & 3)
-			if padding > int64(r.Len()) {
-				padding = int64(r.Len())
-			}
-			if _, err := r.Seek(padding, io.SeekCurrent); err != nil {
-				return nil, err
-			}
-		}
-
-		return typs, nil
+	sec, dat, err := f.swiftSection("__constg_swiftt")
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("MachO has no '__constg_swiftt' section: %w", ErrSwiftSectionError)
+	var typs []swift.Type
+	r := bytes.NewReader(dat)
+
+	for r.Len() > 0 {
+		before := r.Len()
+		addr := sec.Addr + uint64(len(dat)-before)
+
+		typ, err := f.readType(r, addr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read swift colocate type at address %#x: %w",
+				addr, err)
+		}
+
+		typs = append(typs, *typ)
+		end, _ := r.Seek(0, io.SeekCurrent)
+		if r.Len() >= before || end > int64(len(dat)) {
+			return nil, fmt.Errorf("invalid swift colocated type size at %#x", typ.Address)
+		}
+		padding := min(int64(-(sec.Addr+uint64(end))&3), int64(r.Len()))
+		if _, err := r.Seek(padding, io.SeekCurrent); err != nil {
+			return nil, err
+		}
+	}
+
+	return typs, nil
 }
 
 // GetSwiftColocateMetadata parses all the colocated metadata in the __TEXT.__textg_swiftm section
@@ -858,48 +849,12 @@ func (f *File) GetSwiftColocateMetadata() ([]swift.ConformanceDescriptor, error)
 // GetSwiftTypes parses all the swift in the __TEXT.__swift5_types section
 func (f *File) GetSwiftTypes() (typs []swift.Type, err error) {
 	for _, sec := range f.Sections {
-		if sec.Seg == "__TEXT" && (sec.Name == "__swift5_types" || sec.Name == "__swift5_types2") {
-			off, err := f.vma.GetOffset(sec.Addr)
-			if err != nil {
-				return nil, fmt.Errorf("failed to convert vmaddr: %v", err)
-			}
-			f.cr.Seek(int64(off), io.SeekStart)
-
-			dat := make([]byte, sec.Size)
-			if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
-				return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-			}
-
-			r := bytes.NewReader(dat)
-
-			relOffsets := make([]swift.RelativeIndirectablePointer, len(dat)/sizeOfInt32)
-			for i := 0; i < len(dat)/sizeOfInt32; i++ {
-				curr, _ := r.Seek(0, io.SeekCurrent)
-				relOffsets[i].Address = sec.Addr + uint64(curr)
-				if err := binary.Read(r, f.ByteOrder, &relOffsets[i].RelOff); err != nil {
-					return nil, fmt.Errorf("failed to read relative offsets: %v", err)
-				}
-			}
-
-			for _, relOff := range relOffsets {
-				addr, err := relOff.GetAddress(f.GetPointerAtAddress)
-				if err != nil {
-					return nil, fmt.Errorf("failed to get type address from relative indirectable pointer: %v", err)
-				}
-
-				if typ, ok := f.swift[addr]; ok { // check cache
-					if typ, ok := typ.(*swift.Type); ok {
-						typs = append(typs, *typ)
-					}
-				} else {
-					typ, err := f.readTypeAtAddress(addr)
-					if err != nil {
-						return nil, fmt.Errorf("failed to read type at address %#x: %v", addr, err)
-					}
-
-					typs = append(typs, *typ)
-				}
-			}
+		if sec.Seg != "__TEXT" || (sec.Name != "__swift5_types" && sec.Name != "__swift5_types2") {
+			continue
+		}
+		typs, err = f.appendSwiftTypes(typs, sec)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -910,15 +865,66 @@ func (f *File) GetSwiftTypes() (typs []swift.Type, err error) {
 	return nil, fmt.Errorf("MachO has no '__swift5_types' or '__swift5_types2' sections: %w", ErrSwiftSectionError)
 }
 
+// appendSwiftTypes appends the types that a section lists.
+func (f *File) appendSwiftTypes(typs []swift.Type, sec *types.Section) ([]swift.Type, error) {
+	dat, err := f.swiftSectionData(sec)
+	if err != nil {
+		return nil, err
+	}
+	for _, relOff := range f.swiftRelativePointers(sec, dat) {
+		typ, err := f.typeAtPointer(relOff)
+		if err != nil {
+			return nil, err
+		}
+		if typ != nil {
+			typs = append(typs, *typ)
+		}
+	}
+	return typs, nil
+}
+
+// typeAtPointer returns the type that a relative pointer refers to, or nil if
+// something else was already read at its address.
+func (f *File) typeAtPointer(relOff swift.RelativeIndirectablePointer) (*swift.Type, error) {
+	addr, err := relOff.GetAddress(f.GetPointerAtAddress)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get type address from relative indirectable pointer: %v",
+			err)
+	}
+	if cached, ok := f.swift[addr]; ok {
+		typ, _ := cached.(*swift.Type)
+		return typ, nil
+	}
+	typ, err := f.readTypeAtAddress(addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read type at address %#x: %v", addr, err)
+	}
+	return typ, nil
+}
+
 // readTypeAtAddress reads a type descriptor through its own cursor. Name, parent
 // and field resolution seek f.cr, so sharing that cursor would corrupt the inline
 // descriptor reads, the recorded Size, and any trailing fields.
 func (f *File) readTypeAtAddress(addr uint64) (*swift.Type, error) {
-	limit := int64(f.fileDataSize(addr, 1<<63-1))
-	if limit == 0 {
-		return nil, fmt.Errorf("no file data for swift type at address %#x", addr)
+	r, err := f.swiftReader(addr)
+	if err != nil {
+		return nil, err
 	}
-	return f.readType(io.NewSectionReader(swiftTypeAddressReader{f.cr, addr}, 0, limit), addr)
+	return f.readType(r, addr)
+}
+
+// swiftReader returns a reader, independent of f.cr, of the data from addr to
+// the end of its segment. An address in another image of a shared cache has no
+// segment here, so there only the cache ends the data.
+func (f *File) swiftReader(addr uint64) (*io.SectionReader, error) {
+	limit := f.fileDataSize(addr, 1<<63-1)
+	if seg := f.segmentForFileAddress(addr); seg != nil {
+		limit = min(limit, seg.Memsz-(addr-seg.Addr))
+	}
+	if limit == 0 {
+		return nil, fmt.Errorf("no file data for swift descriptor at address %#x", addr)
+	}
+	return io.NewSectionReader(swiftTypeAddressReader{f.cr, addr}, 0, int64(limit)), nil
 }
 
 // swiftTypeAddressReader keeps cache-file selection tied to the VM address.
@@ -1258,47 +1264,20 @@ func (f *File) parseAnonymous(r io.ReadSeeker, typ *swift.Type) (err error) {
 }
 
 func (f *File) parseProtocol(r io.ReadSeeker, typ *swift.Type) (prot *swift.Protocol, err error) {
-	off, _ := r.Seek(0, io.SeekCurrent) // save offset
+	c := newSwiftCursor(r, typ.Address)
 
 	prot = &swift.Protocol{Address: typ.Address}
 
-	if err := prot.TargetProtocolDescriptor.Read(r, typ.Address); err != nil {
+	if err := c.read(&prot.TargetProtocolDescriptor); err != nil {
 		return nil, fmt.Errorf("failed to read swift module descriptor: %v", err)
 	}
-
-	if prot.NumRequirementsInSignature > 0 {
-		prot.SignatureRequirements = make([]swift.TargetGenericRequirement, prot.NumRequirementsInSignature)
-		for i := 0; i < int(prot.NumRequirementsInSignature); i++ {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			if err := prot.SignatureRequirements[i].Read(r, typ.Address+uint64(curr-off)); err != nil {
-				return nil, fmt.Errorf("failed to read protocols signature requirements : %v", err)
-			}
-		}
+	if err := readProtocolRequirements(c, prot); err != nil {
+		return nil, err
 	}
 
-	if prot.NumRequirements > 0 {
-		prot.Requirements = make([]swift.TargetProtocolRequirement, prot.NumRequirements)
-		for i := 0; i < int(prot.NumRequirements); i++ {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			if err := prot.Requirements[i].Read(r, typ.Address+uint64(curr-off)); err != nil {
-				return nil, fmt.Errorf("failed to read protocols requirements : %v", err)
-			}
-		}
-	}
-
-	if prot.ParentOffset.IsSet() {
-		f.cr.SeekToAddr(prot.ParentOffset.GetAddress())
-		prot.Parent, err = f.getContextDesc(prot.ParentOffset.GetAddress())
-		if err != nil {
-			return nil, fmt.Errorf("failed to get parent: %v", err)
-		}
-		typ.Parent = &swift.Type{
-			Address: prot.ParentOffset.GetAddress(),
-			Name:    prot.Parent.Name,
-			Parent: &swift.Type{
-				Name: prot.Parent.Parent,
-			},
-		}
+	prot.Parent, err = f.resolveParent(typ, prot.ParentOffset)
+	if err != nil {
+		return nil, err
 	}
 
 	prot.Name, err = f.GetCString(prot.NameOffset.GetAddress())
@@ -1314,90 +1293,137 @@ func (f *File) parseProtocol(r io.ReadSeeker, typ *swift.Type) (prot *swift.Prot
 		}
 	}
 
-	if len(prot.SignatureRequirements) > 0 {
-		for idx, req := range prot.SignatureRequirements {
-			prot.SignatureRequirements[idx].Param, err = f.makeSymbolicMangledNameStringRef(req.ParamOff.GetAddress())
-			if err != nil {
-				return nil, fmt.Errorf("failed to get signature requirement param name: %v", err)
-			}
-			switch req.Flags.Kind() {
-			case swift.GRKindProtocol:
-				protPtr := swift.RelativeTargetProtocolDescriptorPointer{
-					Address: req.TypeOrProtocolOrConformanceOrLayoutOff.Address,
-					RelOff:  req.TypeOrProtocolOrConformanceOrLayoutOff.RelOff,
-				}
-				if protPtr.IsObjC() {
-					ptr, err := protPtr.GetAddress(f.GetPointerAtAddress)
-					if err != nil {
-						return nil, fmt.Errorf("failed to read signature requirement objc protocol pointer: %v", err)
-					}
-					ptr, err = f.GetPointerAtAddress(ptr + 8)
-					if err != nil {
-						return nil, fmt.Errorf("failed to read signature requirement objc protocol name pointer: %v", err)
-					}
-					prot.SignatureRequirements[idx].Kind, err = f.GetCString(ptr)
-					if err != nil {
-						return nil, fmt.Errorf("failed to read signature requirement objc protocol name: %v", err)
-					}
-				} else {
-					ptr, err := req.TypeOrProtocolOrConformanceOrLayoutOff.GetAddress(f.GetPointerAtAddress)
-					if err != nil {
-						return nil, fmt.Errorf("failed to read signature requirement protocol pointer: %v", err)
-					}
-					if ptr == 0 {
-						ptr = req.TypeOrProtocolOrConformanceOrLayoutOff.GetRelPtrAddress()
-						if (ptr & 1) == 1 {
-							ptr = ptr &^ 1
-						}
-						if bind, err := f.GetBindName(ptr); err == nil {
-							prot.SignatureRequirements[idx].Kind = bind
-						}
-					} else {
-						prot.SignatureRequirements[idx].Kind, err = f.GetBindName(ptr)
-						if err != nil {
-							f.cr.SeekToAddr(ptr)
-							pc, err := f.getContextDesc(ptr)
-							if err != nil {
-								return nil, fmt.Errorf("failed to read signature requirement protocol: %v", err)
-							}
-							if pc.Parent != "" {
-								prot.SignatureRequirements[idx].Kind = fmt.Sprintf("%s.%s", pc.Parent, pc.Name)
-							} else {
-								prot.SignatureRequirements[idx].Kind = pc.Name
-							}
-						}
-					}
-				}
-			case swift.GRKindSameType, swift.GRKindBaseClass, swift.GRKSameShape:
-				prot.SignatureRequirements[idx].Kind, err = f.makeSymbolicMangledNameStringRef(req.TypeOrProtocolOrConformanceOrLayoutOff.GetRelPtrAddress())
-				if err != nil {
-					return nil, fmt.Errorf("failed to read signature requirement type mangled name: %v", err)
-				}
-			case swift.GRKindSameConformance:
-				f.cr.SeekToAddr(req.TypeOrProtocolOrConformanceOrLayoutOff.GetRelPtrAddress())
-				var pc swift.TargetProtocolConformanceDescriptor
-				if err := pc.Read(f.cr, req.TypeOrProtocolOrConformanceOrLayoutOff.GetRelPtrAddress()); err != nil {
-					return nil, fmt.Errorf("failed to read signature requirement protocol conformance descriptor: %v", err)
-				}
-				prot.SignatureRequirements[idx].Kind, err = f.GetCString(pc.ProtocolOffsest.GetRelPtrAddress())
-				if err != nil {
-					return nil, fmt.Errorf("failed to read signature requirement protocol conformance descriptor: %v", err)
-				}
-			case swift.GRKindLayout:
-				prot.SignatureRequirements[idx].Kind = swift.GenericRequirementLayoutKind(req.TypeOrProtocolOrConformanceOrLayoutOff.RelOff).String()
-			case swift.GRKindInvertedProtocols:
-				prot.SignatureRequirements[idx].Kind = swift.InvertibleProtocolSet(uint32(req.TypeOrProtocolOrConformanceOrLayoutOff.RelOff) >> 16).String()
-			default:
-				return nil, fmt.Errorf("unknown signature requirement kind: %v", req.Flags.Kind())
-			}
-		}
+	if err := f.resolveSignatureRequirements(prot.SignatureRequirements); err != nil {
+		return nil, err
 	}
 
-	curr, _ := r.Seek(0, io.SeekCurrent)
-	typ.Size = int64(curr - off)
+	typ.Size = int64(c.addr() - typ.Address)
 	typ.Type = *prot
 
 	return prot, nil
+}
+
+func readProtocolRequirements(c swiftCursor, prot *swift.Protocol) (err error) {
+	if prot.NumRequirementsInSignature > 0 {
+		prot.SignatureRequirements, err = readSwiftRecords[swift.TargetGenericRequirement](
+			c, prot.NumRequirementsInSignature)
+		if err != nil {
+			return fmt.Errorf("failed to read protocols signature requirements : %v", err)
+		}
+	}
+	if prot.NumRequirements > 0 {
+		prot.Requirements, err = readSwiftRecords[swift.TargetProtocolRequirement](
+			c, prot.NumRequirements)
+		if err != nil {
+			return fmt.Errorf("failed to read protocols requirements : %v", err)
+		}
+	}
+	return nil
+}
+
+func (f *File) resolveSignatureRequirements(reqs []swift.TargetGenericRequirement) (err error) {
+	for idx := range reqs {
+		req := &reqs[idx]
+		req.Param, err = f.makeSymbolicMangledNameStringRef(req.ParamOff.GetAddress())
+		if err != nil {
+			return fmt.Errorf("failed to get signature requirement param name: %v", err)
+		}
+		req.Kind, err = f.signatureRequirementKind(&req.TargetGenericRequirementDescriptor)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *File) signatureRequirementKind(
+	req *swift.TargetGenericRequirementDescriptor,
+) (string, error) {
+	pointer := req.TypeOrProtocolOrConformanceOrLayoutOff
+	switch req.Flags.Kind() {
+	case swift.GRKindProtocol:
+		return f.signatureRequirementProtocol(pointer)
+	case swift.GRKindSameType, swift.GRKindBaseClass, swift.GRKSameShape:
+		name, err := f.makeSymbolicMangledNameStringRef(pointer.GetRelPtrAddress())
+		if err != nil {
+			return "", fmt.Errorf("failed to read signature requirement type mangled name: %v", err)
+		}
+		return name, nil
+	case swift.GRKindSameConformance:
+		return f.signatureRequirementConformance(pointer.GetRelPtrAddress())
+	case swift.GRKindLayout:
+		return swift.GenericRequirementLayoutKind(pointer.RelOff).String(), nil
+	case swift.GRKindInvertedProtocols:
+		return swift.InvertibleProtocolSet(uint32(pointer.RelOff) >> 16).String(), nil
+	default:
+		return "", fmt.Errorf("unknown signature requirement kind: %v", req.Flags.Kind())
+	}
+}
+
+// signatureRequirementProtocol returns the name of the protocol, or an empty
+// string if its pointer is null and has no bind.
+func (f *File) signatureRequirementProtocol(
+	pointer swift.RelativeIndirectablePointer,
+) (string, error) {
+	protPtr := swift.RelativeTargetProtocolDescriptorPointer{
+		Address: pointer.Address,
+		RelOff:  pointer.RelOff,
+	}
+	if protPtr.IsObjC() {
+		return f.signatureRequirementObjCProtocol(protPtr)
+	}
+	ptr, err := pointer.GetAddress(f.GetPointerAtAddress)
+	if err != nil {
+		return "", fmt.Errorf("failed to read signature requirement protocol pointer: %v", err)
+	}
+	if ptr == 0 {
+		return f.boundContext(pointer.GetRelPtrAddress() &^ 1).Name, nil
+	}
+	if bind, err := f.GetBindName(ptr); err == nil {
+		return bind, nil
+	}
+	pc, err := f.getContextDesc(ptr)
+	if err != nil {
+		return "", fmt.Errorf("failed to read signature requirement protocol: %v", err)
+	}
+	if pc.Parent != "" {
+		return fmt.Sprintf("%s.%s", pc.Parent, pc.Name), nil
+	}
+	return pc.Name, nil
+}
+
+func (f *File) signatureRequirementObjCProtocol(
+	pointer swift.RelativeTargetProtocolDescriptorPointer,
+) (string, error) {
+	ptr, err := pointer.GetAddress(f.GetPointerAtAddress)
+	if err != nil {
+		return "", fmt.Errorf("failed to read signature requirement objc protocol pointer: %v", err)
+	}
+	ptr, err = f.GetPointerAtAddress(ptr + 8)
+	if err != nil {
+		return "", fmt.Errorf("failed to read signature requirement objc protocol name pointer: %v",
+			err)
+	}
+	name, err := f.GetCString(ptr)
+	if err != nil {
+		return "", fmt.Errorf("failed to read signature requirement objc protocol name: %v", err)
+	}
+	return name, nil
+}
+
+func (f *File) signatureRequirementConformance(addr uint64) (string, error) {
+	f.cr.SeekToAddr(addr)
+	var pc swift.TargetProtocolConformanceDescriptor
+	if err := pc.Read(f.cr, addr); err != nil {
+		return "", fmt.Errorf(
+			"failed to read signature requirement protocol conformance descriptor: %v", err)
+	}
+	name, err := f.GetCString(pc.ProtocolOffsest.GetRelPtrAddress())
+	if err != nil {
+		return "", fmt.Errorf(
+			"failed to read signature requirement protocol conformance descriptor: %v", err)
+	}
+	return name, nil
 }
 
 func (f *File) readProtocolConformance(r io.ReadSeeker, addr uint64) (pcd *swift.ConformanceDescriptor, err error) {
@@ -1815,610 +1841,470 @@ func (f *File) parseOpaqueType(r io.ReadSeeker, typ *swift.Type) (err error) {
 }
 
 func (f *File) parseClassDescriptor(r io.ReadSeeker, typ *swift.Type) (err error) {
-	off, _ := r.Seek(0, io.SeekCurrent) // save offset
+	c := newSwiftCursor(r, typ.Address)
 
 	var class swift.Class
-	if err := class.TargetClassDescriptor.Read(r, typ.Address); err != nil {
+	if err := c.read(&class.TargetClassDescriptor); err != nil {
 		return fmt.Errorf("failed to read %T: %v", class.TargetClassDescriptor, err)
 	}
-
-	if class.Flags.IsGeneric() {
-		class.GenericContext = &swift.TypeGenericContext{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := class.GenericContext.TargetTypeGenericContextDescriptorHeader.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read generic header: %v", err)
-		}
-		class.GenericContext.Parameters = make([]swift.GenericParamDescriptor, class.GenericContext.Base.NumParams)
-		if err := binary.Read(r, f.ByteOrder, &class.GenericContext.Parameters); err != nil {
-			return fmt.Errorf("failed to read generic params: %v", err)
-		}
-		curr, _ = r.Seek(0, io.SeekCurrent)
-		r.Seek(int64(Align(uint64(curr), 4)), io.SeekStart)
-		class.GenericContext.Requirements = make([]swift.TargetGenericRequirement, class.GenericContext.Base.NumRequirements)
-		for i := 0; i < int(class.GenericContext.Base.NumRequirements); i++ {
-			curr, _ = r.Seek(0, io.SeekCurrent)
-			if err := class.GenericContext.Requirements[i].Read(r, typ.Address+uint64(curr-off)); err != nil {
-				return fmt.Errorf("failed to read generic requirement: %v", err)
-			}
-		}
-		if class.GenericContext.Base.Flags.HasTypePacks() {
-			var hdr swift.GenericPackShapeHeader
-			if err := binary.Read(r, f.ByteOrder, &hdr); err != nil {
-				return fmt.Errorf("failed to read generic pack shape header: %v", err)
-			}
-			class.GenericContext.TypePacks = make([]swift.GenericPackShapeDescriptor, hdr.NumPacks)
-			if err := binary.Read(r, f.ByteOrder, &class.GenericContext.TypePacks); err != nil {
-				return fmt.Errorf("failed to read generic pack shape descriptors: %v", err)
-			}
-		}
-		if err := f.skipSwiftGenericContextTail(r,
-			class.GenericContext.Base.Flags, class.GenericContext.Base.NumParams); err != nil {
-			return err
-		}
+	if err := f.readClassParts(c, &class); err != nil {
+		return err
+	}
+	if err := f.resolveSuperclass(&class); err != nil {
+		return err
 	}
 
-	if class.Flags.KindSpecific().HasResilientSuperclass() {
-		curr, _ := r.Seek(0, io.SeekCurrent)
+	err = f.resolveTypeContext(typ, &class.TargetTypeContextDescriptor, class.GenericContext)
+	if err != nil {
+		return err
+	}
+
+	if err := f.resolveVTable(class.VTable, typ.Fields); err != nil {
+		return err
+	}
+
+	typ.Size = int64(c.addr() - typ.Address)
+	typ.Type = class
+
+	return nil
+}
+
+// readClassParts reads the optional parts that follow a class descriptor.
+func (f *File) readClassParts(c swiftCursor, class *swift.Class) (err error) {
+	flags := class.Flags.KindSpecific()
+
+	class.GenericContext, err = f.readTypeGenericContext(c, class.Flags)
+	if err != nil {
+		return err
+	}
+	if flags.HasResilientSuperclass() {
 		class.ResilientSuperclass = &swift.ResilientSuperclass{}
-		if err := class.ResilientSuperclass.TargetResilientSuperclass.Read(r, typ.Address+uint64(curr-off)); err != nil {
+		if err := c.read(&class.ResilientSuperclass.TargetResilientSuperclass); err != nil {
 			return fmt.Errorf("failed to read resilient superclass: %v", err)
 		}
 	}
-
-	if class.Flags.KindSpecific().MetadataInitialization().Foreign() {
-		class.ForeignMetadata = &swift.TargetForeignMetadataInitialization{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := class.ForeignMetadata.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read foreign metadata initialization: %v", err)
-		}
+	class.ForeignMetadata, class.SingletonMetadata, err = readMetadataInitialization(c, flags)
+	if err != nil {
+		return err
 	}
-
-	if class.Flags.KindSpecific().MetadataInitialization().Singleton() {
-		class.SingletonMetadata = &swift.TargetSingletonMetadataInitialization{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := class.SingletonMetadata.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read singleton metadata initialization: %v", err)
-		}
+	if err := f.readClassMethods(c, class); err != nil {
+		return err
 	}
-
-	if class.Flags.KindSpecific().HasVTable() {
-		class.VTable = &swift.VTable{}
-		if err := binary.Read(r, f.ByteOrder, &class.VTable.TargetVTableDescriptorHeader); err != nil {
-			return fmt.Errorf("failed to read vtable header: %v", err)
-		}
-		class.VTable.Methods = make([]swift.Method, class.VTable.VTableSize)
-		for i := 0; i < int(class.VTable.VTableSize); i++ {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			if err := class.VTable.Methods[i].Read(r, typ.Address+uint64(curr-off)); err != nil {
-				return fmt.Errorf("failed to read vtable method descriptor: %v", err)
-			}
-		}
-	}
-
-	if class.Flags.KindSpecific().HasOverrideTable() {
-		var ohdr swift.TargetOverrideTableHeader
-		if err := binary.Read(r, f.ByteOrder, &ohdr); err != nil {
-			return fmt.Errorf("failed to read method override table header: %v", err)
-		}
-		class.MethodOverrides = make([]swift.TargetMethodOverrideDescriptor, ohdr.NumEntries)
-		for i := uint32(0); i < ohdr.NumEntries; i++ {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			if err := class.MethodOverrides[i].Read(r, typ.Address+uint64(curr-off)); err != nil {
-				return fmt.Errorf("failed to read method override table entry: %v", err)
-			}
-		}
-	}
-
 	if class.HasObjCResilientClassStub() {
-		curr, _ := r.Seek(0, io.SeekCurrent)
 		class.ObjCResilientClassStubInfo = &swift.TargetObjCResilientClassStubInfo{}
-		if err := class.ObjCResilientClassStubInfo.Read(r, typ.Address+uint64(curr-off)); err != nil {
+		if err := c.read(class.ObjCResilientClassStubInfo); err != nil {
 			return fmt.Errorf("failed to read objc resilient class stub: %v", err)
 		}
 	}
+	return f.readClassPrespecializations(c, class)
+}
 
-	if class.Flags.KindSpecific().HasCanonicalMetadataPrespecializations() {
-		var lc swift.TargetCanonicalSpecializedMetadatasListCount
-		if err := binary.Read(r, f.ByteOrder, &lc); err != nil {
-			return fmt.Errorf("failed to read canonical metadata prespecialization: %v", err)
+func (f *File) readClassMethods(c swiftCursor, class *swift.Class) (err error) {
+	if class.Flags.KindSpecific().HasVTable() {
+		class.VTable = &swift.VTable{}
+		err := binary.Read(c, f.ByteOrder, &class.VTable.TargetVTableDescriptorHeader)
+		if err != nil {
+			return fmt.Errorf("failed to read vtable header: %v", err)
 		}
-		class.Metadatas = make([]swift.Metadata, lc.Count)
-		for i := 0; i < int(lc.Count); i++ {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			if err := class.Metadatas[i].TargetCanonicalSpecializedMetadatasListEntry.Read(r, typ.Address+uint64(curr-off)); err != nil {
-				return fmt.Errorf("failed to read canonical metadata list entry: %v", err)
-			}
-		}
-		class.CachingOnceToken = &swift.TargetCanonicalSpecializedMetadatasCachingOnceToken{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := class.CachingOnceToken.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read canonical metadata prespecialization: %v", err)
-		}
-		class.MetadataAccessors = make([]swift.TargetCanonicalSpecializedMetadataAccessorsListEntry, lc.Count)
-		for i := 0; i < int(lc.Count); i++ {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			if err := class.MetadataAccessors[i].Read(r, typ.Address+uint64(curr-off)); err != nil {
-				return fmt.Errorf("failed to read canonical metadata accessors list entry: %v", err)
-			}
-		}
-		for idx, m := range class.Metadatas {
-			f.cr.SeekToAddr(m.Metadata.GetAddress())
-			if err := binary.Read(f.cr, f.ByteOrder, &class.Metadatas[idx].TargetMetadata); err != nil {
-				return fmt.Errorf("failed to read metadata: %w", err)
-			}
-			class.Metadatas[idx].TargetMetadata.TypeDescriptor = f.vma.Convert(class.Metadatas[idx].TargetMetadata.TypeDescriptor)
-			class.Metadatas[idx].TargetMetadata.TypeMetadataAddress = f.vma.Convert(class.Metadatas[idx].TargetMetadata.TypeMetadataAddress)
+		class.VTable.Methods, err = readSwiftRecords[swift.Method](c, class.VTable.VTableSize)
+		if err != nil {
+			return fmt.Errorf("failed to read vtable method descriptor: %v", err)
 		}
 	}
-
-	if class.FieldOffsetVectorOffset != 0 {
-		if class.Flags.KindSpecific().HasResilientSuperclass() {
-			class.FieldOffsetVectorOffset += class.MetadataNegativeSizeInWordsORResilientMetadataBounds
+	if class.Flags.KindSpecific().HasOverrideTable() {
+		var ohdr swift.TargetOverrideTableHeader
+		if err := binary.Read(c, f.ByteOrder, &ohdr); err != nil {
+			return fmt.Errorf("failed to read method override table header: %v", err)
 		}
-		// FIXME: what the hell are field offset vectors?
+		class.MethodOverrides, err = readSwiftRecords[swift.TargetMethodOverrideDescriptor](
+			c, ohdr.NumEntries)
+		if err != nil {
+			return fmt.Errorf("failed to read method override table entry: %v", err)
+		}
 	}
+	return nil
+}
 
+func (f *File) readClassPrespecializations(c swiftCursor, class *swift.Class) (err error) {
+	if !class.Flags.KindSpecific().HasCanonicalMetadataPrespecializations() {
+		return nil
+	}
+	class.Metadatas, class.CachingOnceToken, err = f.readCanonicalMetadatas(c)
+	if err != nil {
+		return err
+	}
+	class.MetadataAccessors, err =
+		readSwiftRecords[swift.TargetCanonicalSpecializedMetadataAccessorsListEntry](
+			c, uint32(len(class.Metadatas)))
+	if err != nil {
+		return fmt.Errorf("failed to read canonical metadata accessors list entry: %v", err)
+	}
+	return f.resolveMetadatas(class.Metadatas)
+}
+
+// resolveSuperclass sets the names of the class's superclass, and makes the
+// field offsets of a class with a resilient one absolute.
+func (f *File) resolveSuperclass(class *swift.Class) (err error) {
 	if class.ResilientSuperclass != nil {
-		// FIXME: this hasn't been tested for the ObjC kinds and will probably fail when they are read as contextDescs
-		var addr uint64
-		switch class.Flags.KindSpecific().ResilientSuperclassReferenceKind() {
-		case swift.DirectTypeDescriptor, swift.DirectObjCClassName:
-			addr = class.ResilientSuperclass.Superclass.GetAddress()
-		case swift.IndirectTypeDescriptor, swift.IndirectObjCClass:
-			addr, err = f.GetPointerAtAddress(class.ResilientSuperclass.Superclass.GetAddress())
-			if err != nil {
-				return fmt.Errorf("failed to read targer relative direct pointer: %v", err)
-			}
+		if class.FieldOffsetVectorOffset != 0 {
+			bounds := class.MetadataNegativeSizeInWordsORResilientMetadataBounds
+			class.FieldOffsetVectorOffset += bounds
+			// FIXME: what the hell are field offset vectors?
 		}
-		if bind, err := f.GetBindName(addr); err == nil {
-			class.ResilientSuperclass.Type = &swift.Type{
-				Address: class.ParentOffset.GetAddress(),
-				Name:    bind,
-				Parent: &swift.Type{
-					Name: "",
-				},
-			}
-		} else {
-			rsc, err := f.getContextDesc(addr)
-			if err != nil {
-				return fmt.Errorf("failed to get parent: %v", err)
-			}
-			class.ResilientSuperclass.Type = &swift.Type{
-				Address: class.ParentOffset.GetAddress(),
-				Name:    rsc.Name,
-				Parent: &swift.Type{
-					Name: rsc.Parent,
-				},
-			}
+		class.ResilientSuperclass.Type, err = f.resilientSuperclass(class)
+		if err != nil {
+			return err
 		}
 	}
-
 	if class.SuperclassType.IsSet() {
 		class.SuperClass, err = f.makeSymbolicMangledNameStringRef(class.SuperclassType.GetAddress())
 		if err != nil {
 			return fmt.Errorf("failed to read swift class superclass mangled name: %v", err)
 		}
 	}
-
-	typ.Name, err = f.GetCString(class.NameOffset.GetAddress())
-	if err != nil {
-		return fmt.Errorf("failed to read cstring: %v", err)
-	}
-
-	if class.Flags.KindSpecific().HasImportInfo() {
-		typ.ImportInfo, err = f.getTypeImportInfo(class.NameOffset.GetAddress() + uint64(len(typ.Name)+1))
-		if err != nil {
-			return fmt.Errorf("failed to read type import info: %v", err)
-		}
-	}
-
-	if class.ParentOffset.IsSet() {
-		f.cr.SeekToAddr(class.ParentOffset.GetAddress())
-		ctx, err := f.getContextDesc(class.ParentOffset.GetAddress())
-		if err != nil {
-			return fmt.Errorf("failed to get parent: %v", err)
-		}
-		typ.Parent = &swift.Type{
-			Address: class.ParentOffset.GetAddress(),
-			Name:    ctx.Name,
-			Parent: &swift.Type{
-				Name: ctx.Parent,
-			},
-		}
-	}
-
-	if class.GenericContext != nil {
-		if err := f.parseGenericContext(class.GenericContext); err != nil {
-			return fmt.Errorf("failed to parse class generic context: %v", err)
-		}
-	}
-
-	if class.FieldsOffset.IsSet() {
-		if item, ok := f.swift[class.FieldsOffset.GetAddress()]; ok { // check cache
-			if fd, ok := item.(*swift.Field); ok {
-				typ.Fields = fd
-			}
-		} else {
-			f.cr.SeekToAddr(class.FieldsOffset.GetAddress())
-			fd, err := f.readField(f.cr, class.FieldsOffset.GetAddress())
-			if err != nil {
-				return fmt.Errorf("failed to read swift field: %w", err)
-			}
-			typ.Fields = fd
-		}
-	}
-
-	if class.VTable != nil { // enrich vtable
-		for idx, method := range class.VTable.Methods {
-			// set address
-			if method.Flags.IsAsync() {
-				f.cr.SeekToAddr(method.Impl.GetRelPtrAddress())
-				class.VTable.Methods[idx].Address, err = method.Impl.GetAddress(f.cr)
-				if err != nil {
-					return fmt.Errorf("failed to read targer relative direct pointer: %v", err)
-				}
-			} else {
-				class.VTable.Methods[idx].Address = method.Impl.GetRelPtrAddress()
-			}
-			// set symbol
-			if syms, err := f.FindAddressSymbols(class.VTable.Methods[idx].Address); err == nil {
-				if len(syms) > 0 {
-					for _, s := range syms {
-						if !s.Type.IsDebugSym() {
-							class.VTable.Methods[idx].Symbol = s.Name
-							break
-						}
-					}
-				}
-			}
-		}
-		if typ.Fields != nil { // enrich vtable with field var getter/setter/modifiers
-			// collect vars
-			var vars []swift.FieldRecord
-			for _, f := range typ.Fields.Records {
-				if f.Flags.IsVar() {
-					vars = append(vars, f)
-				}
-			}
-			// map vars to getter/setter/modify methods
-			if len(vars) > 0 && len(vars)*3 <= len(class.VTable.Methods) {
-				fidx := 0
-				prev := swift.MDKMax
-				var mindexes []int
-				for idx, method := range class.VTable.Methods {
-					switch method.Flags.Kind() {
-					case swift.MDKGetter:
-						if prev == swift.MDKMax {
-							mindexes = append(mindexes, idx)
-						} else {
-							prev = swift.MDKMax
-							mindexes = []int{}
-							mindexes = append(mindexes, idx)
-						}
-					case swift.MDKSetter:
-						if prev == swift.MDKGetter {
-							mindexes = append(mindexes, idx)
-						} else {
-							prev = swift.MDKMax
-							mindexes = []int{}
-						}
-					case swift.MDKModifyCoroutine:
-						if prev == swift.MDKSetter {
-							mindexes = append(mindexes, idx)
-							for _, m := range mindexes {
-								if fidx < len(vars) {
-									if class.VTable.Methods[m].Symbol == "" {
-										if class.VTable.Methods[m].Impl.IsSet() {
-											class.VTable.Methods[m].Symbol = fmt.Sprintf("%s.%s.sub_%x", strings.TrimPrefix(vars[fidx].Name, "$__lazy_storage_$_"), class.VTable.Methods[m].Flags.Kind(), class.VTable.Methods[m].Address)
-										} else {
-											class.VTable.Methods[m].Symbol = fmt.Sprintf("%s.%s", strings.TrimPrefix(vars[fidx].Name, "$__lazy_storage_$_"), class.VTable.Methods[m].Flags.Kind())
-										}
-									}
-								}
-							}
-							fidx++
-						} else {
-							prev = swift.MDKMax
-							mindexes = []int{}
-						}
-					}
-					prev = method.Flags.Kind()
-				}
-			}
-		}
-	}
-
-	curr, _ := r.Seek(0, io.SeekCurrent)
-	typ.Size = int64(curr - off)
-	typ.Type = class
-
 	return nil
 }
 
-func (f *File) parseStructDescriptor(r io.ReadSeeker, typ *swift.Type) (err error) {
-	off, _ := r.Seek(0, io.SeekCurrent) // save offset
-
-	var st swift.Struct
-	if err := st.TargetStructDescriptor.Read(r, typ.Address); err != nil {
-		return fmt.Errorf("failed to read %T: %v", st.TargetStructDescriptor, err)
-	}
-
-	if st.Flags.IsGeneric() {
-		st.GenericContext = &swift.TypeGenericContext{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := st.GenericContext.TargetTypeGenericContextDescriptorHeader.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read generic header: %v", err)
-		}
-		st.GenericContext.Parameters = make([]swift.GenericParamDescriptor, st.GenericContext.Base.NumParams)
-		if err := binary.Read(r, f.ByteOrder, &st.GenericContext.Parameters); err != nil {
-			return fmt.Errorf("failed to read generic params: %v", err)
-		}
-		curr, _ = r.Seek(0, io.SeekCurrent)
-		r.Seek(int64(Align(uint64(curr), 4)), io.SeekStart)
-		st.GenericContext.Requirements = make([]swift.TargetGenericRequirement, st.GenericContext.Base.NumRequirements)
-		for i := 0; i < int(st.GenericContext.Base.NumRequirements); i++ {
-			curr, _ = r.Seek(0, io.SeekCurrent)
-			if err := st.GenericContext.Requirements[i].Read(r, typ.Address+uint64(curr-off)); err != nil {
-				return fmt.Errorf("failed to read generic requirement: %v", err)
-			}
-		}
-		if st.GenericContext.Base.Flags.HasTypePacks() {
-			var hdr swift.GenericPackShapeHeader
-			if err := binary.Read(r, f.ByteOrder, &hdr); err != nil {
-				return fmt.Errorf("failed to read generic pack shape header: %v", err)
-			}
-			st.GenericContext.TypePacks = make([]swift.GenericPackShapeDescriptor, hdr.NumPacks)
-			if err := binary.Read(r, f.ByteOrder, &st.GenericContext.TypePacks); err != nil {
-				return fmt.Errorf("failed to read generic pack shape descriptors: %v", err)
-			}
-		}
-		if err := f.skipSwiftGenericContextTail(r,
-			st.GenericContext.Base.Flags, st.GenericContext.Base.NumParams); err != nil {
-			return err
+// FIXME: this hasn't been tested for the ObjC kinds and will probably fail when
+// they are read as contextDescs
+func (f *File) resilientSuperclass(class *swift.Class) (*swift.Type, error) {
+	var addr uint64
+	var err error
+	switch class.Flags.KindSpecific().ResilientSuperclassReferenceKind() {
+	case swift.DirectTypeDescriptor, swift.DirectObjCClassName:
+		addr = class.ResilientSuperclass.Superclass.GetAddress()
+	case swift.IndirectTypeDescriptor, swift.IndirectObjCClass:
+		addr, err = f.GetPointerAtAddress(class.ResilientSuperclass.Superclass.GetAddress())
+		if err != nil {
+			return nil, fmt.Errorf("failed to read targer relative direct pointer: %v", err)
 		}
 	}
-
-	if st.Flags.KindSpecific().MetadataInitialization().Foreign() {
-		st.ForeignMetadata = &swift.TargetForeignMetadataInitialization{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := st.ForeignMetadata.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read foreign metadata initialization: %v", err)
-		}
+	typ := &swift.Type{Address: class.ParentOffset.GetAddress(), Parent: &swift.Type{}}
+	if bind, err := f.GetBindName(addr); err == nil {
+		typ.Name = bind
+		return typ, nil
 	}
-
-	if st.Flags.KindSpecific().MetadataInitialization().Singleton() {
-		st.SingletonMetadata = &swift.TargetSingletonMetadataInitialization{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := st.SingletonMetadata.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read singleton metadata initialization: %v", err)
-		}
-	}
-
-	if st.Flags.KindSpecific().HasCanonicalMetadataPrespecializations() {
-		var lc swift.TargetCanonicalSpecializedMetadatasListCount
-		if err := binary.Read(r, f.ByteOrder, &lc); err != nil {
-			return fmt.Errorf("failed to read canonical metadata prespecialization: %v", err)
-		}
-		st.Metadatas = make([]swift.Metadata, lc.Count)
-		for i := 0; i < int(lc.Count); i++ {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			if err := st.Metadatas[i].TargetCanonicalSpecializedMetadatasListEntry.Read(r, typ.Address+uint64(curr-off)); err != nil {
-				return fmt.Errorf("failed to read canonical metadata list entry: %v", err)
-			}
-		}
-		st.CachingOnceToken = &swift.TargetCanonicalSpecializedMetadatasCachingOnceToken{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := st.CachingOnceToken.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read canonical metadata prespecialization: %v", err)
-		}
-		for idx, m := range st.Metadatas {
-			f.cr.SeekToAddr(m.Metadata.GetAddress())
-			if err := binary.Read(f.cr, f.ByteOrder, &st.Metadatas[idx].TargetMetadata); err != nil {
-				return fmt.Errorf("failed to read metadata: %w", err)
-			}
-			// fmt.Printf("metadata: %s\n", st.Metadatas[idx].TargetMetadata.GetKind())
-			st.Metadatas[idx].TargetMetadata.TypeDescriptor = f.vma.Convert(st.Metadatas[idx].TargetMetadata.TypeDescriptor)
-			st.Metadatas[idx].TargetMetadata.TypeMetadataAddress = f.vma.Convert(st.Metadatas[idx].TargetMetadata.TypeMetadataAddress)
-		}
-	}
-
-	typ.Name, err = f.GetCString(st.NameOffset.GetAddress())
+	rsc, err := f.getContextDesc(addr)
 	if err != nil {
-		return fmt.Errorf("failed to read cstring: %v", err)
+		return nil, fmt.Errorf("failed to get parent: %v", err)
 	}
+	typ.Name, typ.Parent.Name = rsc.Name, rsc.Parent
+	return typ, nil
+}
 
-	if st.Flags.KindSpecific().HasImportInfo() {
-		typ.ImportInfo, err = f.getTypeImportInfo(st.NameOffset.GetAddress() + uint64(len(typ.Name)+1))
-		if err != nil {
-			return fmt.Errorf("failed to read type import info: %v", err)
-		}
+// resolveVTable sets the addresses and symbols of the methods, if there is a vtable.
+func (f *File) resolveVTable(vtable *swift.VTable, fields *swift.Field) (err error) {
+	if vtable == nil {
+		return nil
 	}
-
-	if st.ParentOffset.IsSet() {
-		f.cr.SeekToAddr(st.ParentOffset.GetAddress())
-		ctx, err := f.getContextDesc(st.ParentOffset.GetAddress())
-		if err != nil {
-			return fmt.Errorf("failed to get parent: %v", err)
-		}
-		typ.Parent = &swift.Type{
-			Address: st.ParentOffset.GetAddress(),
-			Name:    ctx.Name,
-			Parent: &swift.Type{
-				Name: ctx.Parent,
-			},
-		}
-	}
-
-	if st.GenericContext != nil {
-		if err := f.parseGenericContext(st.GenericContext); err != nil {
-			return fmt.Errorf("failed to parse struct generic context: %v", err)
-		}
-	}
-
-	if st.FieldsOffset.IsSet() {
-		if item, ok := f.swift[st.FieldsOffset.GetAddress()]; ok { // check cache
-			if fd, ok := item.(*swift.Field); ok {
-				typ.Fields = fd
+	for idx := range vtable.Methods {
+		method := &vtable.Methods[idx]
+		// set address
+		if method.Flags.IsAsync() {
+			f.cr.SeekToAddr(method.Impl.GetRelPtrAddress())
+			method.Address, err = method.Impl.GetAddress(f.cr)
+			if err != nil {
+				return fmt.Errorf("failed to read targer relative direct pointer: %v", err)
 			}
 		} else {
-			f.cr.SeekToAddr(st.FieldsOffset.GetAddress())
-			fd, err := f.readField(f.cr, st.FieldsOffset.GetAddress())
-			if err != nil {
-				return fmt.Errorf("failed to read swift field: %w", err)
-			}
-			typ.Fields = fd
+			method.Address = method.Impl.GetRelPtrAddress()
+		}
+		method.Symbol = f.firstSymbolName(method.Address)
+	}
+	if fields != nil { // enrich vtable with field var getter/setter/modifiers
+		nameAccessors(vtable.Methods, fields.Records)
+	}
+	return nil
+}
+
+// firstSymbolName returns the name of the first symbol at addr that is not a
+// debug symbol, or an empty string.
+func (f *File) firstSymbolName(addr uint64) string {
+	syms, err := f.FindAddressSymbols(addr)
+	if err != nil {
+		return ""
+	}
+	for _, s := range syms {
+		if !s.Type.IsDebugSym() {
+			return s.Name
 		}
 	}
+	return ""
+}
 
-	curr, _ := r.Seek(0, io.SeekCurrent)
-	typ.Size = int64(curr - off)
+// nameAccessors names the methods without a symbol that are accessors of the
+// vars among fields. The accessors of each var follow each other: a getter, a
+// setter and a modify coroutine.
+func nameAccessors(methods []swift.Method, fields []swift.FieldRecord) {
+	vars := slices.DeleteFunc(slices.Clone(fields), func(field swift.FieldRecord) bool {
+		return !field.Flags.IsVar()
+	})
+	if len(vars)*3 > len(methods) {
+		return
+	}
+	for idx := 1; idx < len(methods) && len(vars) > 0; idx++ {
+		if methods[idx].Flags.Kind() != swift.MDKModifyCoroutine ||
+			methods[idx-1].Flags.Kind() != swift.MDKSetter {
+			continue
+		}
+		if idx > 1 && methods[idx-2].Flags.Kind() == swift.MDKGetter {
+			nameAccessor(&methods[idx-2], vars[0].Name)
+			nameAccessor(&methods[idx-1], vars[0].Name)
+		}
+		nameAccessor(&methods[idx], vars[0].Name)
+		vars = vars[1:]
+	}
+}
+
+func nameAccessor(method *swift.Method, name string) {
+	if method.Symbol != "" {
+		return
+	}
+	method.Symbol = fmt.Sprintf("%s.%s",
+		strings.TrimPrefix(name, "$__lazy_storage_$_"), method.Flags.Kind())
+	if method.Impl.IsSet() {
+		method.Symbol += fmt.Sprintf(".sub_%x", method.Address)
+	}
+}
+
+func (f *File) parseStructDescriptor(r io.ReadSeeker, typ *swift.Type) (err error) {
+	c := newSwiftCursor(r, typ.Address)
+
+	var st swift.Struct
+	if err := c.read(&st.TargetStructDescriptor); err != nil {
+		return fmt.Errorf("failed to read %T: %v", st.TargetStructDescriptor, err)
+	}
+	st.GenericContext, err = f.readTypeGenericContext(c, st.Flags)
+	if err != nil {
+		return err
+	}
+	st.ForeignMetadata, st.SingletonMetadata, err = readMetadataInitialization(
+		c, st.Flags.KindSpecific())
+	if err != nil {
+		return err
+	}
+	st.Metadatas, st.CachingOnceToken, err = f.readValuePrespecializations(
+		c, st.Flags.KindSpecific())
+	if err != nil {
+		return err
+	}
+
+	err = f.resolveTypeContext(typ, &st.TargetTypeContextDescriptor, st.GenericContext)
+	if err != nil {
+		return err
+	}
+
+	typ.Size = int64(c.addr() - typ.Address)
 	typ.Type = st
 
 	return nil
 }
 
 func (f *File) parseEnumDescriptor(r io.ReadSeeker, typ *swift.Type) (err error) {
-	off, _ := r.Seek(0, io.SeekCurrent) // save offset
+	c := newSwiftCursor(r, typ.Address)
 
 	var enum swift.Enum
-	if err := enum.TargetEnumDescriptor.Read(r, typ.Address); err != nil {
+	if err := c.read(&enum.TargetEnumDescriptor); err != nil {
 		return fmt.Errorf("failed to read %T: %v", enum.TargetEnumDescriptor, err)
 	}
-
-	if enum.Flags.IsGeneric() {
-		enum.GenericContext = &swift.TypeGenericContext{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := enum.GenericContext.TargetTypeGenericContextDescriptorHeader.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read generic header: %v", err)
-		}
-		enum.GenericContext.Parameters = make([]swift.GenericParamDescriptor, enum.GenericContext.Base.NumParams)
-		if err := binary.Read(r, f.ByteOrder, &enum.GenericContext.Parameters); err != nil {
-			return fmt.Errorf("failed to read generic params: %v", err)
-		}
-		curr, _ = r.Seek(0, io.SeekCurrent)
-		r.Seek(int64(Align(uint64(curr), 4)), io.SeekStart)
-		enum.GenericContext.Requirements = make([]swift.TargetGenericRequirement, enum.GenericContext.Base.NumRequirements)
-		for i := 0; i < int(enum.GenericContext.Base.NumRequirements); i++ {
-			curr, _ = r.Seek(0, io.SeekCurrent)
-			if err := enum.GenericContext.Requirements[i].Read(r, typ.Address+uint64(curr-off)); err != nil {
-				return fmt.Errorf("failed to read generic requirement: %v", err)
-			}
-		}
-		if enum.GenericContext.Base.Flags.HasTypePacks() {
-			var hdr swift.GenericPackShapeHeader
-			if err := binary.Read(r, f.ByteOrder, &hdr); err != nil {
-				return fmt.Errorf("failed to read generic pack shape header: %v", err)
-			}
-			enum.GenericContext.TypePacks = make([]swift.GenericPackShapeDescriptor, hdr.NumPacks)
-			if err := binary.Read(r, f.ByteOrder, &enum.GenericContext.TypePacks); err != nil {
-				return fmt.Errorf("failed to read generic pack shape descriptors: %v", err)
-			}
-		}
-		if err := f.skipSwiftGenericContextTail(r,
-			enum.GenericContext.Base.Flags, enum.GenericContext.Base.NumParams); err != nil {
-			return err
-		}
+	enum.GenericContext, err = f.readTypeGenericContext(c, enum.Flags)
+	if err != nil {
+		return err
+	}
+	enum.ForeignMetadata, enum.SingletonMetadata, err = readMetadataInitialization(
+		c, enum.Flags.KindSpecific())
+	if err != nil {
+		return err
+	}
+	enum.Metadatas, enum.CachingOnceToken, err = f.readValuePrespecializations(
+		c, enum.Flags.KindSpecific())
+	if err != nil {
+		return err
 	}
 
-	if enum.Flags.KindSpecific().MetadataInitialization().Foreign() {
-		enum.ForeignMetadata = &swift.TargetForeignMetadataInitialization{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := enum.ForeignMetadata.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read foreign metadata initialization: %v", err)
-		}
+	err = f.resolveTypeContext(typ, &enum.TargetTypeContextDescriptor, enum.GenericContext)
+	if err != nil {
+		return err
 	}
 
-	if enum.Flags.KindSpecific().MetadataInitialization().Singleton() {
-		enum.SingletonMetadata = &swift.TargetSingletonMetadataInitialization{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := enum.SingletonMetadata.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read singleton metadata initialization: %v", err)
+	typ.Size = int64(c.addr() - typ.Address)
+	typ.Type = enum
+
+	return nil
+}
+
+// readTypeGenericContext returns nil if the type is not generic.
+func (f *File) readTypeGenericContext(
+	c swiftCursor, flags swift.ContextDescriptorFlags,
+) (*swift.TypeGenericContext, error) {
+	if !flags.IsGeneric() {
+		return nil, nil
+	}
+	ctx := &swift.TypeGenericContext{}
+	if err := c.read(&ctx.TargetTypeGenericContextDescriptorHeader); err != nil {
+		return nil, fmt.Errorf("failed to read generic header: %v", err)
+	}
+	ctx.Parameters = make([]swift.GenericParamDescriptor, ctx.Base.NumParams)
+	if err := binary.Read(c, f.ByteOrder, &ctx.Parameters); err != nil {
+		return nil, fmt.Errorf("failed to read generic params: %v", err)
+	}
+	curr, _ := c.Seek(0, io.SeekCurrent)
+	c.Seek(int64(Align(uint64(curr), 4)), io.SeekStart)
+	var err error
+	ctx.Requirements, err = readSwiftRecords[swift.TargetGenericRequirement](
+		c, uint32(ctx.Base.NumRequirements))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read generic requirement: %v", err)
+	}
+	if ctx.Base.Flags.HasTypePacks() {
+		var hdr swift.GenericPackShapeHeader
+		if err := binary.Read(c, f.ByteOrder, &hdr); err != nil {
+			return nil, fmt.Errorf("failed to read generic pack shape header: %v", err)
+		}
+		ctx.TypePacks = make([]swift.GenericPackShapeDescriptor, hdr.NumPacks)
+		if err := binary.Read(c, f.ByteOrder, &ctx.TypePacks); err != nil {
+			return nil, fmt.Errorf("failed to read generic pack shape descriptors: %v", err)
 		}
 	}
+	return ctx, f.skipSwiftGenericContextTail(c, ctx.Base.Flags, ctx.Base.NumParams)
+}
 
-	if enum.Flags.KindSpecific().HasCanonicalMetadataPrespecializations() {
-		var lc swift.TargetCanonicalSpecializedMetadatasListCount
-		if err := binary.Read(r, f.ByteOrder, &lc); err != nil {
-			return fmt.Errorf("failed to read canonical metadata prespecialization: %v", err)
+// readMetadataInitialization returns the part that flags declare, if any.
+func readMetadataInitialization(c swiftCursor, flags swift.TypeContextDescriptorFlags) (
+	*swift.TargetForeignMetadataInitialization, *swift.TargetSingletonMetadataInitialization, error,
+) {
+	switch kind := flags.MetadataInitialization(); {
+	case kind.Foreign():
+		foreign := &swift.TargetForeignMetadataInitialization{}
+		if err := c.read(foreign); err != nil {
+			return nil, nil, fmt.Errorf("failed to read foreign metadata initialization: %v", err)
 		}
-		enum.Metadatas = make([]swift.Metadata, lc.Count)
-		for i := 0; i < int(lc.Count); i++ {
-			curr, _ := r.Seek(0, io.SeekCurrent)
-			if err := enum.Metadatas[i].TargetCanonicalSpecializedMetadatasListEntry.Read(r, typ.Address+uint64(curr-off)); err != nil {
-				return fmt.Errorf("failed to read canonical metadata list entry: %v", err)
-			}
+		return foreign, nil, nil
+	case kind.Singleton():
+		singleton := &swift.TargetSingletonMetadataInitialization{}
+		if err := c.read(singleton); err != nil {
+			return nil, nil, fmt.Errorf("failed to read singleton metadata initialization: %v", err)
 		}
-		enum.CachingOnceToken = &swift.TargetCanonicalSpecializedMetadatasCachingOnceToken{}
-		curr, _ := r.Seek(0, io.SeekCurrent)
-		if err := enum.CachingOnceToken.Read(r, typ.Address+uint64(curr-off)); err != nil {
-			return fmt.Errorf("failed to read canonical metadata prespecialization: %v", err)
-		}
-		for idx, m := range enum.Metadatas {
-			f.cr.SeekToAddr(m.Metadata.GetAddress())
-			if err := binary.Read(f.cr, f.ByteOrder, &enum.Metadatas[idx].TargetMetadata); err != nil {
-				return fmt.Errorf("failed to read metadata: %w", err)
-			}
-			enum.Metadatas[idx].TargetMetadata.TypeDescriptor = f.vma.Convert(enum.Metadatas[idx].TargetMetadata.TypeDescriptor)
-			enum.Metadatas[idx].TargetMetadata.TypeMetadataAddress = f.vma.Convert(enum.Metadatas[idx].TargetMetadata.TypeMetadataAddress)
-		}
+		return nil, singleton, nil
+	default:
+		return nil, nil, nil
 	}
+}
 
-	if enum.NumPayloadCasesAndPayloadSizeOffset != 0 {
-		// fmt.Println(enum.TargetEnumDescriptor.String())
+// readValuePrespecializations reads the prespecialized metadata of a struct or
+// enum, if flags declare any.
+func (f *File) readValuePrespecializations(
+	c swiftCursor, flags swift.TypeContextDescriptorFlags,
+) ([]swift.Metadata, *swift.TargetCanonicalSpecializedMetadatasCachingOnceToken, error) {
+	if !flags.HasCanonicalMetadataPrespecializations() {
+		return nil, nil, nil
 	}
-
-	if enum.ParentOffset.IsSet() {
-		f.cr.SeekToAddr(enum.ParentOffset.GetAddress())
-		ctx, err := f.getContextDesc(enum.ParentOffset.GetAddress())
-		if err != nil {
-			return fmt.Errorf("failed to get parent: %v", err)
-		}
-		typ.Parent = &swift.Type{
-			Address: enum.ParentOffset.GetAddress(),
-			Name:    ctx.Name,
-			Parent: &swift.Type{
-				Name: ctx.Parent,
-			},
-		}
+	metadatas, token, err := f.readCanonicalMetadatas(c)
+	if err != nil {
+		return nil, nil, err
 	}
+	return metadatas, token, f.resolveMetadatas(metadatas)
+}
 
-	typ.Name, err = f.GetCString(enum.NameOffset.GetAddress())
+func (f *File) readCanonicalMetadatas(c swiftCursor) (
+	[]swift.Metadata, *swift.TargetCanonicalSpecializedMetadatasCachingOnceToken, error,
+) {
+	var lc swift.TargetCanonicalSpecializedMetadatasListCount
+	if err := binary.Read(c, f.ByteOrder, &lc); err != nil {
+		return nil, nil, fmt.Errorf("failed to read canonical metadata prespecialization: %v", err)
+	}
+	metadatas, err := readSwiftRecords[swift.Metadata](c, lc.Count)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read canonical metadata list entry: %v", err)
+	}
+	token := &swift.TargetCanonicalSpecializedMetadatasCachingOnceToken{}
+	if err := c.read(token); err != nil {
+		return nil, nil, fmt.Errorf("failed to read canonical metadata prespecialization: %v", err)
+	}
+	return metadatas, token, nil
+}
+
+// resolveMetadatas reads the metadata that each list entry refers to.
+func (f *File) resolveMetadatas(metadatas []swift.Metadata) error {
+	for idx := range metadatas {
+		m := &metadatas[idx]
+		f.cr.SeekToAddr(m.Metadata.GetAddress())
+		if err := binary.Read(f.cr, f.ByteOrder, &m.TargetMetadata); err != nil {
+			return fmt.Errorf("failed to read metadata: %w", err)
+		}
+		m.TypeDescriptor = f.vma.Convert(m.TypeDescriptor)
+		m.TypeMetadataAddress = f.vma.Convert(m.TypeMetadataAddress)
+	}
+	return nil
+}
+
+// resolveTypeContext reads what the descriptor of a class, struct or enum refers to.
+func (f *File) resolveTypeContext(
+	typ *swift.Type, desc *swift.TargetTypeContextDescriptor, generic *swift.TypeGenericContext,
+) (err error) {
+	typ.Name, err = f.GetCString(desc.NameOffset.GetAddress())
 	if err != nil {
 		return fmt.Errorf("failed to read cstring: %v", err)
 	}
-
-	if enum.Flags.KindSpecific().HasImportInfo() {
-		typ.ImportInfo, err = f.getTypeImportInfo(enum.NameOffset.GetAddress() + uint64(len(typ.Name)+1))
+	if desc.Flags.KindSpecific().HasImportInfo() {
+		typ.ImportInfo, err = f.getTypeImportInfo(
+			desc.NameOffset.GetAddress() + uint64(len(typ.Name)+1))
 		if err != nil {
 			return fmt.Errorf("failed to read type import info: %v", err)
 		}
 	}
-
-	if enum.GenericContext != nil {
-		if err := f.parseGenericContext(enum.GenericContext); err != nil {
-			return fmt.Errorf("failed to parse enum generic context: %v", err)
+	if _, err := f.resolveParent(typ, desc.ParentOffset); err != nil {
+		return err
+	}
+	if generic != nil {
+		if err := f.parseGenericContext(generic); err != nil {
+			return fmt.Errorf("failed to parse %s generic context: %v", typ.Kind, err)
 		}
 	}
+	return f.setTypeFields(typ, desc.FieldsOffset)
+}
 
-	if enum.FieldsOffset.IsSet() {
-		if item, ok := f.swift[enum.FieldsOffset.GetAddress()]; ok { // check cache
-			if fd, ok := item.(*swift.Field); ok {
-				typ.Fields = fd
-			}
-		} else {
-			f.cr.SeekToAddr(enum.FieldsOffset.GetAddress())
-			fd, err := f.readField(f.cr, enum.FieldsOffset.GetAddress())
-			if err != nil {
-				return fmt.Errorf("failed to read swift field: %w", err)
-			}
+// resolveParent sets the type's parent and returns its context, or nil if there
+// is none.
+func (f *File) resolveParent(
+	typ *swift.Type, parent swift.RelativeDirectPointer,
+) (*swift.TargetModuleContext, error) {
+	if !parent.IsSet() {
+		return nil, nil
+	}
+	ctx, err := f.getContextDesc(parent.GetAddress())
+	if err != nil {
+		return nil, fmt.Errorf("failed to get parent: %v", err)
+	}
+	typ.Parent = &swift.Type{
+		Address: parent.GetAddress(),
+		Name:    ctx.Name,
+		Parent: &swift.Type{
+			Name: ctx.Parent,
+		},
+	}
+	return ctx, nil
+}
+
+func (f *File) setTypeFields(typ *swift.Type, fields swift.RelativeDirectPointer) error {
+	if !fields.IsSet() {
+		return nil
+	}
+	addr := fields.GetAddress()
+	if item, ok := f.swift[addr]; ok { // check cache
+		if fd, ok := item.(*swift.Field); ok {
 			typ.Fields = fd
 		}
+		return nil
 	}
-
-	curr, _ := r.Seek(0, io.SeekCurrent)
-	typ.Size = int64(curr - off)
-	typ.Type = enum
-
+	r, err := f.swiftReader(addr)
+	if err != nil {
+		return fmt.Errorf("failed to read swift field: %w", err)
+	}
+	typ.Fields, err = f.readField(r, addr)
+	if err != nil {
+		return fmt.Errorf("failed to read swift field: %w", err)
+	}
 	return nil
 }
 

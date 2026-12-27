@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"unsafe"
 
@@ -122,35 +123,52 @@ func (f *Reader) GetObjCNonLazyClasses() ([]objc.Class, error) {
 }
 
 func (f *Reader) disablePreattachedCategories(vmaddr uint64) (uint64, error) {
-	if (vmaddr & 1) != 0 { // has preattached categories
-		if err := f.DataReader().SeekToAddr(vmaddr & 0xFFFFFFFFFFFFFFFE); err != nil {
-			return 0, fmt.Errorf("failed to seek to entry_list_t at %#x: %v", vmaddr&0xFFFFFFFFFFFFFFFE, err)
-		}
-
-		var entryList objc.EntryList
-		if err := binary.Read(f.DataReader(), f.ByteOrder(), &entryList); err != nil {
-			return 0, fmt.Errorf("failed to read entry_list_t at %#x: %v", vmaddr&0xFFFFFFFFFFFFFFFE, err)
-		}
-
-		entries := make([]objc.Entry, entryList.Count)
-		if err := binary.Read(f.DataReader(), f.ByteOrder(), &entries); err != nil {
-			return 0, fmt.Errorf("failed to read entries[entry_count]: %v", err)
-		}
-
-		curr := (vmaddr & 0xFFFFFFFFFFFFFFFE) + uint64(binary.Size(entryList))
-
-		var mladdrs []uint64
-		for idx, entry := range entries {
-			mladdrs = append(mladdrs,
-				uint64(int64(curr)+int64(idx*binary.Size(entry))+entry.MethodListOffset()))
-		}
-
-		if len(mladdrs) == 0 {
-			return 0, fmt.Errorf("entry_list_t at %#x has no entries", vmaddr&^1)
-		}
-		return mladdrs[len(mladdrs)-1], nil
+	if vmaddr&1 == 0 { // no preattached categories
+		return vmaddr, nil
 	}
-	return vmaddr, nil
+	return f.lastPreattachedList(vmaddr &^ 1)
+}
+
+// lastPreattachedList returns the address that the last entry of the
+// entry_list_t at addr refers to.
+func (f *Reader) lastPreattachedList(addr uint64) (uint64, error) {
+	if err := f.DataReader().SeekToAddr(addr); err != nil {
+		return 0, fmt.Errorf("failed to seek to entry_list_t at %#x: %v", addr, err)
+	}
+	var list objc.EntryList
+	if err := binary.Read(f.DataReader(), f.ByteOrder(), &list); err != nil {
+		return 0, fmt.Errorf("failed to read entry_list_t at %#x: %v", addr, err)
+	}
+	if list.Count == 0 {
+		return 0, fmt.Errorf("entry_list_t at %#x has no entries", addr)
+	}
+	// The count has 32 bits, so the size cannot overflow.
+	const entrySize = uint64(unsafe.Sizeof(objc.Entry(0)))
+	size := uint64(unsafe.Sizeof(list)) + uint64(list.Count)*entrySize
+	if err := f.CheckFileData(addr, size); err != nil {
+		return 0, fmt.Errorf("entry_list_t count too large: %d: %w", list.Count, err)
+	}
+	last := addr + size - entrySize
+	entry, err := f.readListEntry(last)
+	if err != nil {
+		return 0, fmt.Errorf("failed to read the last of %d entries at %#x: %w",
+			list.Count, last, err)
+	}
+	return last + uint64(entry.MethodListOffset()), nil
+}
+
+// readListEntry reads the entry of an entry_list_t at addr. The entry can end the
+// file, and then an io.ReaderAt may return io.EOF with all of its data.
+func (f *Reader) readListEntry(addr uint64) (objc.Entry, error) {
+	var raw [unsafe.Sizeof(objc.Entry(0))]byte
+	n, err := f.DataReader().ReadAtAddr(raw[:], addr)
+	switch {
+	case n < len(raw) && err == nil:
+		return 0, io.ErrUnexpectedEOF
+	case n < len(raw) || err != nil && err != io.EOF:
+		return 0, err
+	}
+	return objc.Entry(f.ByteOrder().Uint64(raw[:])), nil
 }
 
 // GetObjCClass parses an Objective-C class at a given virtual memory address.

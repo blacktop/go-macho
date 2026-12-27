@@ -208,3 +208,128 @@ func TestMultipleStartsOutsideOverflow(t *testing.T) {
 		})
 	}
 }
+
+func TestSegmentCountPastPayload(t *testing.T) {
+	for _, tc := range []struct {
+		count uint32
+		want  string
+	}{
+		{2, "2 segment offsets take 8 bytes but the payload has 4 left"},
+		{1<<32 - 1, "4294967295 segment offsets take 17179869180 bytes but the payload has 4 left"},
+	} {
+		if err := parseTestStarts(t, 28, tc.count, 0); err == nil || err.Error() != tc.want {
+			t.Errorf("err = %v, want %q", err, tc.want)
+		}
+	}
+}
+
+// parseTestStarts parses starts that have the given words at offset.
+func parseTestStarts(t *testing.T, offset uint32, words ...uint32) error {
+	t.Helper()
+	var payload bytes.Buffer
+	for _, value := range []any{
+		DyldChainedFixupsHeader{StartsOffset: offset}, make([]byte, offset-28), words,
+	} {
+		if err := binary.Write(&payload, binary.LittleEndian, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return NewChainedFixups(bytes.NewReader(payload.Bytes()), new(types.MachoReader),
+		binary.LittleEndian).ParseStarts()
+}
+
+// In 32 bits the offset of the segment's starts wraps to 0, the header.
+func TestSegmentStartsOffsetPastPayload(t *testing.T) {
+	err := parseTestStarts(t, 0x40, 1, 1<<32-0x40)
+	want := "failed to read the starts at offset 4294967296 of the 72-byte payload: EOF"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+}
+
+func TestChainLeavesPage(t *testing.T) {
+	const next = uint64(1) << 51 // in the strides of the format
+	none := DYLD_CHAINED_PTR_START_NONE
+	for _, tc := range []struct {
+		name     string
+		format   DCPtrKind
+		starts   []DCPtrStart
+		pointers map[int]uint64
+		want     string
+	}{
+		{"last pointer of the page", DYLD_CHAINED_PTR_64, []DCPtrStart{0xff0, none},
+			map[int]uint64{0xff0: 2 * next}, ""},
+		{"step into the next page", DYLD_CHAINED_PTR_64, []DCPtrStart{0xff8, none},
+			map[int]uint64{0xff8: 2 * next},
+			"chain leaves the page at 0x0: fixup at page offset 0x1000 but page size 0x1000"},
+		{"step over the next page start", DYLD_CHAINED_PTR_64, []DCPtrStart{none, 0},
+			map[int]uint64{0x1000: 0xfff * next},
+			"chain leaves the page at 0x1000: fixup at page offset 0x3ffc but page size 0x1000"},
+		{"start outside the page", DYLD_CHAINED_PTR_64, []DCPtrStart{0x1008, none}, nil,
+			"chain leaves the page at 0x0: fixup at page offset 0x1008 but page size 0x1000"},
+		// Shipping kernels have such a fixup, which starts 4 bytes before the page ends.
+		{"arm64e kernel pointer across pages", DYLD_CHAINED_PTR_ARM64E_KERNEL,
+			[]DCPtrStart{0xff4, none}, map[int]uint64{0xff4: 2 * next}, ""},
+		{"x86-64 kernel cache pointer across pages", DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE,
+			[]DCPtrStart{0xff3, none}, map[int]uint64{0xff3: 12 * next}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseTestChains(t, tc.format, startsSize(2), tc.starts, tc.pointers)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSegmentOffsetWraps(t *testing.T) {
+	start := DyldChainedStarts{DyldChainedStartsInSegment: DyldChainedStartsInSegment{
+		SegmentOffset: 1<<64 - 0x2000, PageSize: 0x1000,
+	}}
+	if offset, err := start.pageOffset(0); err != nil || offset != start.SegmentOffset {
+		t.Errorf("first page = %#x, %v", offset, err)
+	}
+	_, err := start.pageOffset(2)
+	want := "page 2 of the segment at offset 0xffffffffffffe000 is past the largest offset"
+	if err == nil || err.Error() != want {
+		t.Errorf("err = %v, want %q", err, want)
+	}
+}
+
+func TestRepeatedChainStarts(t *testing.T) {
+	none := DYLD_CHAINED_PTR_START_NONE
+	const next = uint64(1) << 51 // of DYLD_CHAINED_PTR_64, in 4-byte strides
+	for _, tc := range []struct {
+		name     string
+		starts   []DCPtrStart
+		pointers map[int]uint64
+		want     string
+	}{
+		{"pointers that touch", []DCPtrStart{multi | 2, none, 0, 8, 16 | last}, nil, ""},
+		{"one start twice", []DCPtrStart{multi | 2, none, 0, 0 | last}, nil,
+			"up to the one at 0x0 they take 16 bytes but end at offset 8"},
+		{"start inside another chain", []DCPtrStart{multi | 2, none, 0, 8 | last},
+			map[int]uint64{0: 2 * next}, "they take 24 bytes but end at offset 16"},
+		{"pointers that overlap", []DCPtrStart{0, none}, map[int]uint64{0: next},
+			"up to the one at 0x4 they take 16 bytes but end at offset 12"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dcf := newTestChains(
+				t, DYLD_CHAINED_PTR_64, startsSize(len(tc.starts)), tc.starts, tc.pointers)
+			for _, call := range []string{"first", "second"} {
+				_, err := dcf.Parse()
+				if tc.want == "" {
+					if err != nil {
+						t.Fatalf("%s parse: %v", call, err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("%s parse: err = %v, want %q", call, err, tc.want)
+				}
+			}
+		})
+	}
+}

@@ -1,6 +1,10 @@
 package objc
 
-import "testing"
+import (
+	"runtime/debug"
+	"strings"
+	"testing"
+)
 
 func Test_decodeType(t *testing.T) {
 	type args struct {
@@ -325,6 +329,92 @@ func TestPropertyTypeWithUnbalancedBrackets(t *testing.T) {
 		}
 		if attrs, _ := p.Attributes(); attrs != "(nonatomic) " {
 			t.Errorf("%q: attributes = %q", encoded, attrs)
+		}
+	}
+}
+
+func TestDecodeTypePrefixes(t *testing.T) {
+	for encoding, want := range map[string]string{
+		"^^i":          "int * *",
+		"^r^i":         "const int * *",
+		"r^i":          "const int *",
+		"rnv":          "in const void",
+		"rnNv":         "in const inout void",
+		"^^?":          "void * /* function */ *",
+		"^r^{?}":       "const void * /* struct */ *",
+		"r":            "const ",
+		"^":            " *",
+		"^^![16,8c]":   "signed char *x __attribute__((aligned(8), vector_size(16))) *",
+		"r^![16,8c]":   "const signed char *x __attribute__((aligned(8), vector_size(16)))",
+		"^r![16,8c]":   "const signed char x __attribute__((aligned(8), vector_size(16))) *",
+		"^{S=^r^i}":    "struct S { const int * *x0; } *",
+		"^@\"NSView\"": "NSView * *",
+	} {
+		if got := decodeType(encoding); got != want {
+			t.Errorf("decodeType(%q) = %q, want %q", encoding, got, want)
+		}
+	}
+}
+
+// An encoding can be 1 MiB long, and decoding must not recurse or copy the
+// result once for each prefix.
+func TestDecodeTypeLongPrefixes(t *testing.T) {
+	const count = 1 << 20
+	for _, tc := range []struct{ name, encoding, want string }{
+		{"pointers", strings.Repeat("^", count) + "i", "int" + strings.Repeat(" *", count)},
+		{"qualifiers", strings.Repeat("r", count) + "i", strings.Repeat("const ", count) + "int"},
+		{"both", strings.Repeat("^r", count/2) + "i",
+			strings.Repeat("const ", count/2) + "int" + strings.Repeat(" *", count/2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer debug.SetMaxStack(debug.SetMaxStack(1 << 20))
+			if got := decodeType(tc.encoding); got != tc.want {
+				t.Errorf("%d bytes that end in %q, want %d bytes",
+					len(got), got[max(0, len(got)-20):], len(tc.want))
+			}
+		})
+	}
+}
+
+// Every level of brackets takes stack and another pass over the encoding.
+func TestDecodeTypeNesting(t *testing.T) {
+	const count = 1 << 15 // enough to exceed the stack below if each level were decoded
+	for _, tc := range []struct{ name, open, end, head string }{
+		{"arrays", "[1", "]", ""},
+		{"structs", "{S=", "}", "struct S { struct S { "},
+		{"unions", "(U=", ")", "union U { union U { "},
+		{"blocks", "<", ">", "((("},
+		{"vectors", "![16,8", "]", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer debug.SetMaxStack(debug.SetMaxStack(8 << 20))
+			nest := func(levels int) string {
+				return decodeType(
+					strings.Repeat(tc.open, levels) + "i" + strings.Repeat(tc.end, levels))
+			}
+			const note = "/* nested in more than 2048 brackets */"
+			if got := nest(maxTypeNesting); !strings.HasPrefix(got, tc.head) ||
+				!strings.Contains(got, "int") || strings.Contains(got, note) {
+				t.Errorf("2048 levels = %.60q, %d bytes", got, len(got))
+			}
+			for _, levels := range []int{maxTypeNesting + 1, count} {
+				if got := nest(levels); strings.Count(got, note) != 1 {
+					t.Errorf("%d levels = %.60q, %d bytes without the note", levels, got, len(got))
+				}
+			}
+		})
+	}
+}
+
+func TestDecodeVectorWithoutType(t *testing.T) {
+	for encoding, want := range map[string]string{
+		"![16,8c]": "signed char x __attribute__((aligned(8), vector_size(16)))",
+		"![16,8]":  "![16,8]",
+		"![16]":    "![16]",
+		"![,8c]":   "![,8c]",
+	} {
+		if got := decodeType(encoding); got != want {
+			t.Errorf("decodeType(%q) = %q, want %q", encoding, got, want)
 		}
 	}
 }

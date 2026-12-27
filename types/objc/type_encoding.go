@@ -119,14 +119,25 @@ type varEncodedType struct {
 	Tail     string // type output tail
 }
 
+// maxTypeNesting is how many brackets inside each other are decoded. Each level
+// takes stack and another pass over what is in it, so a 1 MiB encoding that is
+// only brackets would otherwise take hours. The deepest of 990,000 encodings in
+// the shared caches of builds 22H355, 25E246 and 26D5036l has 29, 1/70 of this.
+const maxTypeNesting = 2048
+
 // decodeMethodTypes decodes the method types and returns a return type and the argument types
 func decodeMethodTypes(encodedTypes string) (string, []string) {
+	return decodeNestedMethodTypes(encodedTypes, 0)
+}
+
+// decodeNestedMethodTypes decodes method types that are inside depth brackets.
+func decodeNestedMethodTypes(encodedTypes string, depth int) (string, []string) {
 	var argTypes []string
 
 	// skip return type
 	encArgs := strings.TrimLeft(skipFirstType(encodedTypes), "0123456789")
 
-	for idx, arg := range getArguments(encArgs) {
+	for idx, arg := range getNestedArguments(encArgs, depth) {
 		switch idx {
 		case 0:
 			argTypes = append(argTypes, fmt.Sprintf("(%s)self", arg.DecType))
@@ -136,7 +147,7 @@ func decodeMethodTypes(encodedTypes string) (string, []string) {
 			argTypes = append(argTypes, fmt.Sprintf("(%s)", arg.DecType))
 		}
 	}
-	return getReturnType(encodedTypes), argTypes
+	return getNestedReturnType(encodedTypes, depth), argTypes
 }
 
 func getLastCapitalizedPart(s string) string {
@@ -284,118 +295,153 @@ func getIVarType(ivType string) string {
 }
 
 func getReturnType(types string) string {
+	return getNestedReturnType(types, 0)
+}
+
+func getNestedReturnType(types string, depth int) string {
 	if len(types) == 0 {
 		return ""
 	}
-	return decodeType(strings.TrimSuffix(types, skipFirstType(types)))
+	return decodeNestedType(strings.TrimSuffix(types, skipFirstType(types)), depth)
 }
 
 func decodeType(encType string) string {
-	var s string
+	return decodeNestedType(encType, 0)
+}
 
+// decodeNestedType decodes a type encoding that is inside depth brackets. The
+// qualifiers and pointers in front of a type can be as many as the encoding is
+// long, so they are not decoded recursively.
+func decodeNestedType(encType string, depth int) string {
+	var qualifiers strings.Builder
+	pointers := 0
+	vectorPointer := false
+	for {
+		rest, ok := strings.CutPrefix(encType, "^")
+		if !ok {
+			spec, size := decodeQualifiers(encType)
+			if size == 0 {
+				break
+			}
+			qualifiers.WriteString(spec)
+			encType = encType[size:]
+			continue
+		}
+		if isVoidPointer(encType) {
+			break
+		}
+		if strings.HasPrefix(rest, "!") {
+			vectorPointer = true
+		} else {
+			pointers++
+		}
+		encType = rest
+	}
+
+	decType := decodeBaseType(encType, depth)
+	if vectorPointer {
+		decType = strings.Replace(decType, "x", "*x", 1)
+	}
+	return qualifiers.String() + decType + strings.Repeat(" *", pointers)
+}
+
+// isVoidPointer reports whether the whole encoding is one of the pointers in typeEncoding.
+func isVoidPointer(encType string) bool {
+	switch encType {
+	case "^?", "^{?}", "^(?)":
+		return true
+	default:
+		return false
+	}
+}
+
+// decodeQualifiers decodes the one or two type specifiers at the start of an
+// encoding, and returns how many there are. Two are written in reverse order.
+func decodeQualifiers(encType string) (string, int) {
+	if encType == "" {
+		return "", 0
+	}
+	spec, ok := typeSpecifiers[encType[:1]]
+	if !ok {
+		return "", 0
+	}
+	if len(encType) > 1 { // TODO: can there be more than 2 specifiers?
+		if spec2, ok := typeSpecifiers[encType[1:2]]; ok {
+			return spec2 + " " + spec + " ", 2
+		}
+	}
+	return spec + " ", 1
+}
+
+// decodeBaseType decodes a type encoding without qualifiers and pointers in front.
+func decodeBaseType(encType string, depth int) string {
 	if typ, ok := typeEncoding[encType]; ok {
 		return typ
 	}
 	if alias, ok := swiftBuiltinTypeAlias[encType]; ok {
 		return alias
 	}
-	if strings.HasPrefix(encType, "@\"SwiftUnresolved_0x") {
-		addr := strings.TrimSuffix(strings.TrimPrefix(encType, "@\"SwiftUnresolved_"), "\"")
-		return fmt.Sprintf("id /* Swift metadata %s */", addr)
+	if addr, ok := strings.CutPrefix(encType, "@\"SwiftUnresolved_0x"); ok {
+		return fmt.Sprintf("id /* Swift metadata 0x%s */", strings.TrimSuffix(addr, "\""))
 	}
-
-	if strings.HasPrefix(encType, "^") {
-		if typ, ok := typeEncoding[encType]; ok {
-			return typ
-		}
-
-		decType := decodeType(encType[1:])
-
-		if len(encType) > 1 && encType[1] == '!' {
-			return strings.Replace(decType, "x", "*x", 1) // vector pointer
-		}
-
-		return decType + " *" // pointer
-	}
-
-	if spec, ok := typeSpecifiers[string(encType[0])]; ok { // TODO: can there be more than 2 specifiers?
-		if len(encType) > 1 {
-			if spec2, ok := typeSpecifiers[string(encType[1])]; ok {
-				return spec2 + " " + spec + " " + decodeType(encType[2:])
-			}
-		}
-		return spec + " " + decodeType(encType[1:])
-	}
-
-	if strings.HasPrefix(encType, "@\"") && len(encType) > 1 {
+	if strings.HasPrefix(encType, "@\"") {
 		return strings.Trim(encType, "@\"") + " *"
 	}
-
 	if strings.HasPrefix(encType, "b") {
 		return decodeBitfield(encType)
 	}
-
 	if len(encType) > 2 {
-		switch encType[0] {
-		case '!': // VECTOR
-			start := strings.IndexByte(encType, '[')
-			end := strings.LastIndexByte(encType, ']')
-			if start == -1 || end == -1 || start+1 > end {
-				return encType
-			}
-			inner := encType[start+1 : end]
-			s += decodeVector(inner)
-
-		case '(': // UNION
-			start := strings.IndexByte(encType, '(')
-			end := strings.LastIndexByte(encType, ')')
-			if start == -1 || end == -1 || start+1 > end {
-				return encType
-			}
-			inner := encType[start+1 : end]
-			s += decodeUnion(inner)
-
-		case '[': // ARRAY
-			start := strings.IndexByte(encType, '[')
-			end := strings.LastIndexByte(encType, ']')
-			if start == -1 || end == -1 || start+1 > end {
-				return encType
-			}
-			inner := encType[start+1 : end]
-			s += decodeArray(inner)
-
-		case '{': // STRUCT
-			if !(strings.Contains(encType, "{") && strings.Contains(encType, "}")) {
-				return "?"
-			}
-			start := strings.IndexByte(encType, '{')
-			end := strings.LastIndexByte(encType, '}')
-			if start == -1 || end == -1 || start+1 > end {
-				return encType
-			}
-			inner := encType[start+1 : end]
-			s += decodeStructure(inner)
-
-		case '<': // block func prototype
-			start := strings.IndexByte(encType, '<')
-			end := strings.LastIndexByte(encType, '>')
-			if start == -1 || end == -1 || start+1 > end {
-				return encType
-			}
-			inner := encType[start+1 : end]
-			ret, args := decodeMethodTypes(inner)
-			s += fmt.Sprintf("(%s (^)(%s))", ret, strings.Join(args, " "))
+		if decType := decodeCompoundType(encType, depth); decType != "" {
+			return decType
 		}
 	}
-
-	if len(s) == 0 {
-		return encType
-	}
-
-	return s
+	return encType
 }
 
-func decodeArray(arrayType string) string {
+// decodeCompoundType decodes a vector, union, array, structure or block
+// prototype. It returns an empty string for any other type, and the encoding
+// itself when its brackets do not match or are inside too many others.
+func decodeCompoundType(encType string, depth int) string {
+	switch encType[0] {
+	case '!':
+		return decodeBracketed(encType, "[]", depth, decodeVector)
+	case '(':
+		return decodeBracketed(encType, "()", depth, decodeUnion)
+	case '[':
+		return decodeBracketed(encType, "[]", depth, decodeArray)
+	case '{':
+		if !strings.Contains(encType, "}") {
+			return "?"
+		}
+		return decodeBracketed(encType, "{}", depth, decodeStructure)
+	case '<':
+		return decodeBracketed(encType, "<>", depth, decodeBlock)
+	default:
+		return ""
+	}
+}
+
+// decodeBracketed decodes what is between the first opening and the last closing bracket.
+func decodeBracketed(
+	encType, brackets string, depth int, decode func(string, int) string,
+) string {
+	start := strings.IndexByte(encType, brackets[0])
+	end := strings.LastIndexByte(encType, brackets[1])
+	if start == -1 || end == -1 || start+1 > end {
+		return encType
+	}
+	if depth >= maxTypeNesting {
+		return fmt.Sprintf("%s /* nested in more than %d brackets */", encType, maxTypeNesting)
+	}
+	return decode(encType[start+1:end], depth+1)
+}
+
+func decodeBlock(prototype string, depth int) string {
+	ret, args := decodeNestedMethodTypes(prototype, depth)
+	return fmt.Sprintf("(%s (^)(%s))", ret, strings.Join(args, " "))
+}
+
+func decodeArray(arrayType string, depth int) string {
 	typIdx := 0
 	for _, c := range arrayType {
 		if c < '0' || c > '9' {
@@ -405,7 +451,7 @@ func decodeArray(arrayType string) string {
 		typIdx++
 	}
 
-	decType := decodeType(arrayType[typIdx:])
+	decType := decodeNestedType(arrayType[typIdx:], depth)
 	if !strings.HasSuffix(decType, "*") {
 		decType += " "
 	}
@@ -413,28 +459,29 @@ func decodeArray(arrayType string) string {
 	return fmt.Sprintf("%sx[%s]", decType, arrayType[:typIdx])
 }
 
-func decodeStructure(structure string) string {
-	return decodeStructOrUnion(structure, "struct")
+func decodeStructure(structure string, depth int) string {
+	return decodeStructOrUnion(structure, "struct", depth)
 }
 
-func decodeUnion(unionType string) string {
-	return decodeStructOrUnion(unionType, "union")
+func decodeUnion(unionType string, depth int) string {
+	return decodeStructOrUnion(unionType, "union", depth)
 }
 
 var (
-	vectorRegExp = regexp.MustCompile(`(?P<size>\d+),(?P<alignment>\d+)(?P<type>.+)`)
+	// type starts at the last group. Matching all of it would take most of the time.
+	vectorRegExp = regexp.MustCompile(`(?P<size>\d+),(?P<alignment>\d+)(?P<type>.)`)
 )
 
-func decodeVector(vectorType string) string {
-	matches := vectorRegExp.FindStringSubmatch(vectorType)
-	if len(matches) != 4 {
+func decodeVector(vectorType string, depth int) string {
+	match := vectorRegExp.FindStringSubmatchIndex(vectorType)
+	if match == nil {
 		return ""
 	}
 
-	vSize := matches[1]
-	vAlignment := matches[2]
+	vSize := vectorType[match[2]:match[3]]
+	vAlignment := vectorType[match[4]:match[5]]
 
-	eType := decodeType(matches[3])
+	eType := decodeNestedType(vectorType[match[6]:], depth)
 	if !strings.HasSuffix(eType, "*") {
 		eType += " "
 	}
@@ -490,7 +537,7 @@ var (
 	vectorIdentifierRegExp = regexp.MustCompile(`(.+[ *])x( __attribute__.+)`)
 )
 
-func decodeStructOrUnion(typ, kind string) string {
+func decodeStructOrUnion(typ, kind string, depth int) string {
 	name, rest, _ := strings.Cut(typ, "=")
 	if name == "?" {
 		name = ""
@@ -502,59 +549,17 @@ func decodeStructOrUnion(typ, kind string) string {
 		return fmt.Sprintf("%s %s", kind, strings.TrimSpace(name))
 	}
 
-	var idx int
 	var fields []string
 	fieldName, rest := getFieldName(rest)
 	field, rest, ok := CutType(rest)
 
 	for ok {
-		// Although technically possible, binaries produced by clang never have a
-		// mix of named and unnamed fields in the same struct. This assumption is
-		// necessary to disambiguate {"x0"@"x1"c}.
-		if fieldName != "" && rest != "" && strings.HasSuffix(field, `"`) && !strings.HasPrefix(rest, `"`) {
-			penultQuoteIdx := strings.LastIndex(strings.TrimRight(field, `"`), `"`)
-			if penultQuoteIdx == -1 {
-				rest = field + rest
-				field = "id"
-			} else {
-				rest = field[penultQuoteIdx:] + rest
-				field = field[:penultQuoteIdx]
-			}
-		}
-
-		if fieldName == "" {
-			fieldName = fmt.Sprintf("x%d", idx)
-		}
-
-		if strings.HasPrefix(field, "b") {
-			span := encodingGetSizeOfArguments(field)
-			fields = append(fields, formatBitfieldDecl(fieldName, span)+";")
-		} else if strings.HasPrefix(field, "[") {
-			array := decodeType(field)
-			array = strings.TrimSpace(strings.Replace(array, "x", fieldName, 1)) + ";"
-			fields = append(fields, array)
+		if fieldName != "" {
+			field, rest = returnFieldName(field, rest)
 		} else {
-			decType := decodeType(field)
-			if !strings.HasSuffix(decType, "))") {
-				if !strings.HasSuffix(decType, "*") {
-					decType += " "
-				}
-
-				fields = append(fields, fmt.Sprintf("%s%s;", decType, fieldName))
-			} else {
-				matches := vectorIdentifierRegExp.FindStringSubmatchIndex(decType)
-				if len(matches) != 6 {
-					fields = append(fields, fmt.Sprintf("%s%s;", decType, fieldName))
-				} else {
-					prefix := decType[:matches[3]]
-					suffix := decType[matches[4]:]
-
-					fields = append(fields, fmt.Sprintf("%s%s%s;", prefix, fieldName, suffix))
-				}
-			}
+			fieldName = fmt.Sprintf("x%d", len(fields))
 		}
-
-		idx++
+		fields = append(fields, decodeField(field, fieldName, depth))
 
 		fieldName, rest = getFieldName(rest)
 		field, rest, ok = CutType(rest)
@@ -563,114 +568,106 @@ func decodeStructOrUnion(typ, kind string) string {
 	return fmt.Sprintf("%s %s{ %s }", kind, name, strings.Join(fields, " "))
 }
 
-func skipFirstType(typStr string) string {
-	if len(typStr) == 0 {
-		return ""
+// returnFieldName moves the name of the next field, if field ends with it, back
+// to rest.
+//
+// Although technically possible, binaries produced by clang never have a
+// mix of named and unnamed fields in the same struct. This assumption is
+// necessary to disambiguate {"x0"@"x1"c}.
+func returnFieldName(field, rest string) (string, string) {
+	if rest == "" || !strings.HasSuffix(field, `"`) || strings.HasPrefix(rest, `"`) {
+		return field, rest
 	}
-	i := 0
-	typ := []byte(typStr)
-	for {
-		if i >= len(typ) {
-			return ""
-		}
-		switch typ[i] {
-		case '+': /* gnu register */
-			fallthrough
-		case 'A': /* _Atomic */
-			fallthrough
-		case 'N': /* inout */
-			fallthrough
-		case 'O': /* bycopy */
-			fallthrough
-		case 'R': /* byref */
-			fallthrough
-		case 'V': /* oneway */
-			fallthrough
-		case 'j': /* _Complex */
-			fallthrough
-		case 'n': /* in */
-			fallthrough
-		case 'o': /* out */
-			fallthrough
-		case 'r': /* const */
-			fallthrough
-		case '|': /* gc invisible */
-			fallthrough
-		case '^': /* pointers */
-			i++
-		case '@': /* objects */
-			if i+1 < len(typ) && typ[i+1] == '?' {
-				i++ /* Blocks */
-			} else if i+1 < len(typ) && typ[i+1] == '"' {
-				i++
-				for i+1 < len(typ) && typ[i+1] != '"' {
-					i++ /* Class */
-				}
-				i++
-			}
-			if i+1 <= len(typ) {
-				return string(typ[i+1:])
-			}
-			return ""
-		case '!': /* vectors */
-			i += 2
-			for i < len(typ) && (typ[i] == ',' || typ[i] >= '0' && typ[i] <= '9') {
-				i++
-			}
-			if i < len(typ) {
-				skip := subtypeUntil(string(typ[i:]), ']')
-				if i+skip+1 <= len(typ) {
-					return string(typ[i+skip+1:])
-				}
-			}
-			return ""
-		case '[': /* arrays */
-			i++
-			for i < len(typ) && typ[i] >= '0' && typ[i] <= '9' {
-				i++
-			}
-			if i < len(typ) {
-				skip := subtypeUntil(string(typ[i:]), ']')
-				if i+skip+1 <= len(typ) {
-					return string(typ[i+skip+1:])
-				}
-			}
-			return ""
-		case '{': /* structures */
-			i++
-			if i < len(typ) {
-				skip := subtypeUntil(string(typ[i:]), '}')
-				if i+skip+1 <= len(typ) {
-					return string(typ[i+skip+1:])
-				}
-			}
-			return ""
-		case '(': /* unions */
-			i++
-			if i < len(typ) {
-				skip := subtypeUntil(string(typ[i:]), ')')
-				if i+skip+1 <= len(typ) {
-					return string(typ[i+skip+1:])
-				}
-			}
-			return ""
-		case '<': /* block func prototype */
-			i++
-			if i < len(typ) {
-				skip := subtypeUntil(string(typ[i:]), '>')
-				if i+skip+1 <= len(typ) {
-					return string(typ[i+skip+1:])
-				}
-			}
-			return ""
-		default: /* basic types */
-			i++
-			if i <= len(typ) {
-				return string(typ[i:])
-			}
-			return ""
-		}
+	penultQuoteIdx := strings.LastIndex(strings.TrimRight(field, `"`), `"`)
+	if penultQuoteIdx == -1 {
+		return "id", field + rest
 	}
+	return field[:penultQuoteIdx], field[penultQuoteIdx:] + rest
+}
+
+// decodeField decodes a field of a structure or union into its declaration.
+func decodeField(field, name string, depth int) string {
+	if strings.HasPrefix(field, "b") {
+		return formatBitfieldDecl(name, encodingGetSizeOfArguments(field)) + ";"
+	}
+	decType := decodeNestedType(field, depth)
+	if strings.HasPrefix(field, "[") {
+		return strings.TrimSpace(strings.Replace(decType, "x", name, 1)) + ";"
+	}
+	if strings.HasSuffix(decType, "))") {
+		match := vectorIdentifierRegExp.FindStringSubmatchIndex(decType)
+		if len(match) == 6 {
+			return decType[:match[3]] + name + decType[match[4]:] + ";"
+		}
+	} else if !strings.HasSuffix(decType, "*") {
+		decType += " "
+	}
+	return decType + name + ";"
+}
+
+const (
+	typePrefixes = "+ANORVjnor|^" // the keys of typeSpecifiers, and pointers
+	digits       = "0123456789"
+)
+
+// skipFirstType returns what follows the first type. The width of a bitfield is
+// not skipped.
+func skipFirstType(typ string) string {
+	if base := strings.TrimLeft(typ, typePrefixes); strings.HasPrefix(base, "b") {
+		return base[1:]
+	}
+	return typ[typeEnd(typ):]
+}
+
+// typeEnd returns the offset at which the first type ends. A type whose closing
+// delimiter is missing ends at most where typ does.
+func typeEnd(typ string) int {
+	base := strings.TrimLeft(typ, typePrefixes)
+	if base == "" {
+		return len(typ)
+	}
+	return min(len(typ)-len(base)+baseTypeEnd(base), len(typ))
+}
+
+// baseTypeEnd is typeEnd for a type without qualifiers and pointers in front.
+// The result can be past the end of typ.
+func baseTypeEnd(typ string) int {
+	switch typ[0] {
+	case '@': /* objects */
+		return objectTypeEnd(typ)
+	case 'b': /* bitfields */
+		return len(typ) - len(strings.TrimLeft(typ[1:], digits))
+	case '!': /* vectors */
+		return bracketsEnd(typ, strings.TrimLeft(typ[min(2, len(typ)):], digits+","), ']')
+	case '[': /* arrays */
+		return bracketsEnd(typ, strings.TrimLeft(typ[1:], digits), ']')
+	case '{': /* structures */
+		return bracketsEnd(typ, typ[1:], '}')
+	case '(': /* unions */
+		return bracketsEnd(typ, typ[1:], ')')
+	case '<': /* block func prototype */
+		return bracketsEnd(typ, typ[1:], '>')
+	default: /* basic types */
+		return 1
+	}
+}
+
+func objectTypeEnd(typ string) int {
+	if strings.HasPrefix(typ, "@?") { /* Blocks */
+		return 2
+	}
+	class, ok := strings.CutPrefix(typ, `@"`)
+	if !ok {
+		return 1
+	}
+	_, rest, _ := strings.Cut(class, `"`)
+	return len(typ) - len(rest)
+}
+
+// bracketsEnd returns the offset in typ behind the end bracket that closes
+// inner, which is the rest of typ from inside the brackets on.
+func bracketsEnd(typ, inner string, end byte) int {
+	return len(typ) - len(inner) + subtypeUntil(inner, end) + 1
 }
 
 func subtypeUntil(typ string, end byte) int {
@@ -691,103 +688,17 @@ func subtypeUntil(typ string, end byte) int {
 	return 0
 }
 
-func CutType(typStr string) (string, string, bool) {
-	var i int
-
-	if len(typStr) == 0 {
+// CutType splits typ into its first type and the rest. A malformed or truncated
+// type ends at most where typ does. ok is false if there is no type.
+func CutType(typ string) (string, string, bool) {
+	if len(typ) == 0 {
 		return "", "", false
 	}
-	if len(typStr) == 1 {
-		return typStr, "", true
+	if len(typ) > 1 && strings.TrimLeft(typ, typePrefixes) == "" {
+		return "", typ[1:], false
 	}
-
-	typ := []byte(typStr)
-	for {
-		if i >= len(typ) {
-			return "", string(typ[1:]), false
-		}
-		switch typ[i] {
-		case '+': /* gnu register */
-			fallthrough
-		case 'A': /* _Atomic */
-			fallthrough
-		case 'N': /* inout */
-			fallthrough
-		case 'O': /* bycopy */
-			fallthrough
-		case 'R': /* byref */
-			fallthrough
-		case 'V': /* oneway */
-			fallthrough
-		case 'j': /* _Complex */
-			fallthrough
-		case 'n': /* in */
-			fallthrough
-		case 'o': /* out */
-			fallthrough
-		case 'r': /* const */
-			fallthrough
-		case '|': /* gc invisible */
-			fallthrough
-		case '^': /* pointers */
-			i++
-		case '@': /* objects */
-			if i+1 < len(typ) && typ[i+1] == '?' {
-				i++ /* Blocks */
-			} else if i+1 < len(typ) && typ[i+1] == '"' {
-				i++
-				for i+1 < len(typ) && typ[i+1] != '"' {
-					i++ /* Class */
-				}
-				i++
-			}
-			return cutAt(typ, i+1)
-		case 'b': /* bitfields */
-			i++
-			for i < len(typ) && typ[i] >= '0' && typ[i] <= '9' {
-				i++
-			}
-			return cutAt(typ, i)
-		case '!': /* vectors */
-			i += 2
-			if i > len(typ) {
-				i = len(typ)
-			}
-			for i < len(typ) && (typ[i] == ',' || typ[i] >= '0' && typ[i] <= '9') {
-				i++
-			}
-			return cutAt(typ, i+subtypeUntil(string(typ[i:]), ']')+1)
-		case '[': /* arrays */
-			i++
-			for i < len(typ) && typ[i] >= '0' && typ[i] <= '9' {
-				i++
-			}
-			return cutAt(typ, i+subtypeUntil(string(typ[i:]), ']')+1)
-		case '{': /* structures */
-			i++
-			return cutAt(typ, i+subtypeUntil(string(typ[i:]), '}')+1)
-		case '(': /* unions */
-			i++
-			return cutAt(typ, i+subtypeUntil(string(typ[i:]), ')')+1)
-		case '<': /* block func prototype */
-			i++
-			return cutAt(typ, i+subtypeUntil(string(typ[i:]), '>')+1)
-		default: /* basic types */
-			i++
-			return cutAt(typ, i)
-		}
-	}
-}
-
-// cutAt splits typ into the head token typ[:end] and the remainder typ[end:],
-// clamping end to len(typ) so a malformed or truncated type encoding (e.g. an
-// unterminated "{", "(", "<", or "@\"" with no closing delimiter) can never
-// drive an out-of-range slice. It always reports ok=true.
-func cutAt(typ []byte, end int) (string, string, bool) {
-	if end > len(typ) {
-		end = len(typ)
-	}
-	return string(typ[:end]), string(typ[end:]), true
+	end := typeEnd(typ)
+	return typ[:end], typ[end:], true
 }
 
 func getNumberOfArguments(types string) int {
@@ -812,6 +723,10 @@ func getNumberOfArguments(types string) int {
 }
 
 func getArguments(encArgs string) []methodEncodedArg {
+	return getNestedArguments(encArgs, 0)
+}
+
+func getNestedArguments(encArgs string, depth int) []methodEncodedArg {
 	var args []methodEncodedArg
 	t, rest, ok := CutType(encArgs)
 	for ok {
@@ -821,7 +736,7 @@ func getArguments(encArgs string) []methodEncodedArg {
 		}
 		args = append(args, methodEncodedArg{
 			EncType:   t,
-			DecType:   decodeType(t),
+			DecType:   decodeNestedType(t, depth),
 			StackSize: rest[:i],
 		})
 		t, rest, ok = CutType(rest[i:])

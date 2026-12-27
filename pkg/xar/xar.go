@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"os"
@@ -26,6 +27,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/blacktop/go-macho/internal/saferio"
 )
 
 var (
@@ -176,94 +179,17 @@ func NewReader(r io.ReaderAt, size int64) (*Reader, error) {
 		xar:   r,
 		size:  size,
 	}
-
-	hdr := make([]byte, xarHeaderSize)
-	_, err := xr.xar.ReadAt(hdr, 0)
+	xh, err := xr.readHeader()
 	if err != nil {
 		return nil, err
 	}
-
-	xh := &xarHeader{}
-	xh.magic = binary.BigEndian.Uint32(hdr[0:4])
-	xh.size = binary.BigEndian.Uint16(hdr[4:6])
-	xh.version = binary.BigEndian.Uint16(hdr[6:8])
-	xh.toc_len_zlib = binary.BigEndian.Uint64(hdr[8:16])
-	xh.toc_len_plain = binary.BigEndian.Uint64(hdr[16:24])
-	xh.checksum_kind = binary.BigEndian.Uint32(hdr[24:28])
-
-	if xh.magic != xarHeaderMagic {
-		return nil, ErrBadMagic
-	}
-
-	if xh.version != xarVersion {
-		return nil, ErrBadVersion
-	}
-
-	if xh.size != xarHeaderSize {
-		return nil, ErrBadHeaderSize
-	}
-
-	ztoc := make([]byte, xh.toc_len_zlib)
-	_, err = xr.xar.ReadAt(ztoc, xarHeaderSize)
+	ztoc, err := xr.readTOC(xh.toc_len_zlib)
 	if err != nil {
 		return nil, err
 	}
-
-	br := bytes.NewBuffer(ztoc)
-	zr, err := zlib.NewReader(br)
+	calcedsum, err := xr.verifyTOC(ztoc, xh.checksum_kind)
 	if err != nil {
 		return nil, err
-	}
-	// dat, err := io.ReadAll(zr)
-	// if err != nil {
-	// 	return nil, err
-	// }
-	// os.WriteFile("toc.xml", dat, 0644)
-
-	xr.root = &xmlXar{}
-	decoder := xml.NewDecoder(zr)
-	decoder.Strict = false
-	err = decoder.Decode(xr.root)
-	if err != nil {
-		return nil, err
-	}
-
-	xr.heapOffset = xarHeaderSize + int64(xh.toc_len_zlib)
-
-	if xr.root.Toc.Checksum == nil {
-		return nil, ErrNoTOCChecksum
-	}
-
-	// Check whether the XAR checksum matches
-	storedsum := make([]byte, xr.root.Toc.Checksum.Size)
-	_, err = io.ReadFull(io.NewSectionReader(xr.xar, xr.heapOffset+xr.root.Toc.Checksum.Offset, xr.root.Toc.Checksum.Size), storedsum)
-	if err != nil {
-		return nil, err
-	}
-
-	var hasher hash.Hash
-	switch xh.checksum_kind {
-	case xarChecksumKindNone:
-		return nil, ErrChecksumUnsupported
-	case xarChecksumKindSHA1:
-		if xr.root.Toc.Checksum.Style != "sha1" {
-			return nil, ErrChecksumTypeMismatch
-		}
-		hasher = sha1.New()
-	case xarChecksumKindMD5:
-		if xr.root.Toc.Checksum.Style != "md5" {
-			return nil, ErrChecksumTypeMismatch
-		}
-		hasher = md5.New()
-	default:
-		return nil, ErrChecksumUnsupported
-	}
-
-	hasher.Write(ztoc)
-	calcedsum := hasher.Sum(nil)
-
-	if !bytes.Equal(calcedsum, storedsum) {
-		return nil, ErrChecksumMismatch
 	}
 
 	// Ignore error. The method automatically sets xr.SignatureError with
@@ -281,6 +207,103 @@ func NewReader(r io.ReaderAt, size int64) (*Reader, error) {
 	return xr, nil
 }
 
+func (r *Reader) readHeader() (*xarHeader, error) {
+	hdr := make([]byte, xarHeaderSize)
+	if _, err := r.xar.ReadAt(hdr, 0); err != nil {
+		return nil, err
+	}
+	xh := &xarHeader{
+		magic:         binary.BigEndian.Uint32(hdr[0:4]),
+		size:          binary.BigEndian.Uint16(hdr[4:6]),
+		version:       binary.BigEndian.Uint16(hdr[6:8]),
+		toc_len_zlib:  binary.BigEndian.Uint64(hdr[8:16]),
+		toc_len_plain: binary.BigEndian.Uint64(hdr[16:24]),
+		checksum_kind: binary.BigEndian.Uint32(hdr[24:28]),
+	}
+	switch {
+	case xh.magic != xarHeaderMagic:
+		return nil, ErrBadMagic
+	case xh.version != xarVersion:
+		return nil, ErrBadVersion
+	case xh.size != xarHeaderSize:
+		return nil, ErrBadHeaderSize
+	}
+	return xh, nil
+}
+
+// readTOC decodes the table of contents, which follows the header, and returns
+// its compressed bytes. The heap starts after them.
+func (r *Reader) readTOC(length uint64) ([]byte, error) {
+	if left := max(r.size-xarHeaderSize, 0); length > uint64(left) {
+		return nil, fmt.Errorf("xar: TOC length %d exceeds the %d bytes after the header",
+			length, left)
+	}
+	ztoc, err := saferio.ReadDataAt(r.xar, length, xarHeaderSize)
+	if err != nil {
+		return nil, err
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(ztoc))
+	if err != nil {
+		return nil, err
+	}
+	r.root = &xmlXar{}
+	decoder := xml.NewDecoder(zr)
+	decoder.Strict = false
+	if err := decoder.Decode(r.root); err != nil {
+		return nil, err
+	}
+	r.heapOffset = xarHeaderSize + int64(length)
+	return ztoc, nil
+}
+
+// readHeap reads the size bytes at offset in the heap.
+func (r *Reader) readHeap(name string, offset, size int64) ([]byte, error) {
+	heapSize := r.size - r.heapOffset
+	if offset < 0 || offset > heapSize {
+		return nil, fmt.Errorf("xar: %s offset %d is outside the %d-byte heap",
+			name, offset, heapSize)
+	}
+	if size < 0 || size > heapSize-offset {
+		return nil, fmt.Errorf("xar: %s size %d is outside the %d bytes left in the heap",
+			name, size, heapSize-offset)
+	}
+	return saferio.ReadDataAt(r.xar, uint64(size), r.heapOffset+offset)
+}
+
+// verifyTOC compares the checksum of the compressed TOC with the one stored in
+// the heap, and returns it.
+func (r *Reader) verifyTOC(ztoc []byte, checksumKind uint32) ([]byte, error) {
+	checksum := r.root.Toc.Checksum
+	if checksum == nil {
+		return nil, ErrNoTOCChecksum
+	}
+	storedsum, err := r.readHeap("TOC checksum", checksum.Offset, checksum.Size)
+	if err != nil {
+		return nil, err
+	}
+
+	var hasher hash.Hash
+	var style string
+	switch checksumKind {
+	case xarChecksumKindSHA1:
+		hasher, style = sha1.New(), "sha1"
+	case xarChecksumKindMD5:
+		hasher, style = md5.New(), "md5"
+	default:
+		return nil, ErrChecksumUnsupported
+	}
+	if checksum.Style != style {
+		return nil, ErrChecksumTypeMismatch
+	}
+
+	hasher.Write(ztoc)
+	calcedsum := hasher.Sum(nil)
+	if !bytes.Equal(calcedsum, storedsum) {
+		return nil, ErrChecksumMismatch
+	}
+	return calcedsum, nil
+}
+
 func (r *Reader) Subdoc() xmlSubdoc {
 	return r.root.Subdoc
 }
@@ -291,72 +314,66 @@ func (r *Reader) TOC() xmlToc {
 
 // Reads signature information from the xmlXar element into
 // the Reader. Also attempts to verify any signatures found.
-func (r *Reader) readAndVerifySignature(root *xmlXar, checksumKind uint32, checksum []byte) (err error) {
+func (r *Reader) readAndVerifySignature(
+	root *xmlXar, checksumKind uint32, checksum []byte,
+) (err error) {
 	defer func() {
 		r.SignatureError = err
 	}()
 
 	// Check if there's a signature ...
 	r.SignatureCreationTime = root.Toc.SignatureCreationTime
-	if root.Toc.Signature != nil {
-		if len(root.Toc.Signature.Certificates) == 0 {
-			return ErrNoCertificates
-		}
+	xmlSig := root.Toc.Signature
+	if xmlSig == nil {
+		return nil
+	}
+	if len(xmlSig.Certificates) == 0 {
+		return ErrNoCertificates
+	}
+	signature, err := r.readHeap("signature", xmlSig.Offset, xmlSig.Size)
+	if err != nil {
+		return err
+	}
+	if err := r.readCertificates(xmlSig.Certificates); err != nil {
+		return err
+	}
 
-		signature := make([]byte, root.Toc.Signature.Size)
-		_, err = r.xar.ReadAt(signature, r.heapOffset+root.Toc.Signature.Offset)
+	if xmlSig.Style != "RSA" {
+		return ErrCertificateTypeUnsupported
+	}
+	pubkey, ok := r.Certificates[0].PublicKey.(*rsa.PublicKey)
+	if !ok {
+		return ErrCertificateTypeMismatch
+	}
+	// NewReader refuses the other kinds of checksum.
+	sighash := crypto.SHA1
+	if checksumKind == xarChecksumKindMD5 {
+		sighash = crypto.MD5
+	}
+	return rsa.VerifyPKCS1v15(pubkey, sighash, checksum, signature)
+}
+
+// readCertificates decodes the base64 certificates and verifies that each one
+// is signed by the next.
+func (r *Reader) readCertificates(encoded []string) error {
+	for _, cb64 := range encoded {
+		cder, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(cb64, "\n", ""))
 		if err != nil {
 			return err
 		}
-
-		// Read certificates
-		for i := 0; i < len(root.Toc.Signature.Certificates); i++ {
-			cb64 := []byte(strings.Replace(root.Toc.Signature.Certificates[i], "\n", "", -1))
-			cder := make([]byte, base64.StdEncoding.DecodedLen(len(cb64)))
-			ndec, err := base64.StdEncoding.Decode(cder, cb64)
-			if err != nil {
-				return err
-			}
-
-			cert, err := x509.ParseCertificate(cder[0:ndec])
-			if err != nil {
-				return err
-			}
-
-			r.Certificates = append(r.Certificates, cert)
+		cert, err := x509.ParseCertificate(cder)
+		if err != nil {
+			return err
 		}
-
-		// Verify validity of chain
-		for i := 1; i < len(r.Certificates); i++ {
-			if err := r.Certificates[i-1].CheckSignatureFrom(r.Certificates[i]); err != nil {
-				return err
-			}
-		}
-
-		var sighash crypto.Hash
-		switch checksumKind {
-		case xarChecksumKindNone:
-			return ErrChecksumUnsupported
-		case xarChecksumKindSHA1:
-			sighash = crypto.SHA1
-		case xarChecksumKindMD5:
-			sighash = crypto.MD5
-		}
-
-		if root.Toc.Signature.Style == "RSA" {
-			pubkey, ok := r.Certificates[0].PublicKey.(*rsa.PublicKey)
-			if !ok {
-				return ErrCertificateTypeMismatch
-			}
-			err = rsa.VerifyPKCS1v15(pubkey, sighash, checksum, signature)
-			if err != nil {
-				return err
-			}
-		} else {
-			return ErrCertificateTypeUnsupported
-		}
+		r.Certificates = append(r.Certificates, cert)
 	}
 
+	// Verify validity of chain
+	for i := 1; i < len(r.Certificates); i++ {
+		if err := r.Certificates[i-1].CheckSignatureFrom(r.Certificates[i]); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

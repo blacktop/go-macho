@@ -109,8 +109,14 @@ func TestParseImportsTruncated(t *testing.T) {
 				fmt.Sprintf("failed to read string at: %d: EOF", 32+size+0x1000)},
 			{"empty pool", "", 1, tc.table(0),
 				fmt.Sprintf("failed to read string at: %d: EOF", 32+size)},
-			{"table without entries", "", 1, tc.table(), "EOF"},
-			{"table cut short", "", 3, tc.table(0, 0), "unexpected EOF"},
+			{"table without entries", "", 1, tc.table(),
+				fmt.Sprintf("1 imports take %d bytes but the payload has 0 left", size)},
+			{"table cut short", "", 3, tc.table(0, 0),
+				fmt.Sprintf("3 imports take %d bytes but the payload has %d left",
+					3*size, 2*size)},
+			{"largest count", "", 1<<32 - 1, tc.table(0),
+				fmt.Sprintf("4294967295 imports take %d bytes but the payload has %d left",
+					(1<<32-1)*uint64(size), size)},
 		} {
 			t.Run(fmt.Sprintf("%d %s", tc.format, bad.name), func(t *testing.T) {
 				dcf := newTestImports(t, tc.format, bad.count, bad.table, bad.pool)

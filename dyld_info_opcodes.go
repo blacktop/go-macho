@@ -2,9 +2,9 @@ package macho
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 
 	"github.com/blacktop/go-macho/pkg/trie"
@@ -19,8 +19,144 @@ func opcodeSegment(segs Segments, index byte) (*Segment, error) {
 	return segs[index], nil
 }
 
+// pointerRuns bounds the opcodes that fix up several pointers, because a few
+// opcode bytes can declare any count.
+type pointerRuns struct {
+	f    *File
+	segs map[*Segment]pointerRun
+}
+
+// pointerRun is what the runs in a segment have used so far.
+type pointerRun struct {
+	pointers uint64
+	size     uint64 // of the pointers
+	end      uint64 // an offset in the segment up to which there is data
+}
+
+// add checks a run of count pointers that start stride bytes apart, the first
+// at offset in seg.
+func (runs *pointerRuns) add(seg *Segment, offset, count, stride uint64) error {
+	size := runs.f.pointerSize()
+	end, err := runs.end(seg, offset, count, stride, size)
+	if err != nil {
+		return err
+	}
+	if count == 1 { // costs its own opcode, so it needs no budget
+		return nil
+	}
+	if end > runs.segs[seg].end {
+		if err := runs.f.probeSegment(seg, end-1); err != nil {
+			return fmt.Errorf("run of %d pointers ends at offset %#x in segment %s: %w",
+				count, end, seg.Name, err)
+		}
+	}
+	return runs.take(seg, count, size, end)
+}
+
+// end returns the offset at which the last byte of a run's pointers, of size
+// bytes each, ends.
+func (runs *pointerRuns) end(seg *Segment, offset, count, stride, size uint64) (uint64, error) {
+	end, err := pointerRunEnd(runs.f.pointerLimit(seg), offset, count, stride, size)
+	if err != nil {
+		return 0, fmt.Errorf("%w in segment %s", err, seg.Name)
+	}
+	if err := checkAddrRange(seg.Addr, end); err != nil {
+		return 0, fmt.Errorf("segment %s: %w", seg.Name, err)
+	}
+	return end, nil
+}
+
+// take counts pointers of size bytes in seg, which has data up to end. The
+// pointers of one opcode list are distinct, so together they cannot take more
+// bytes than that.
+func (runs *pointerRuns) take(seg *Segment, count, size, end uint64) error {
+	run := runs.segs[seg]
+	run.end = max(run.end, end)
+	if count > (run.end-run.size)/size {
+		return fmt.Errorf("run of %d pointers after runs of %d does not fit the first %#x bytes "+
+			"of segment %s", count, run.pointers, run.end, seg.Name)
+	}
+	run.pointers += count
+	run.size += count * size
+	if runs.segs == nil {
+		runs.segs = make(map[*Segment]pointerRun)
+	}
+	runs.segs[seg] = run
+	return nil
+}
+
+// pointerLimit returns the size of the part of seg that can hold pointers.
+// Caller-supplied address maps own backing, so there it is the whole segment.
+func (f *File) pointerLimit(seg *Segment) uint64 {
+	if f.customAddressReader {
+		return seg.Memsz
+	}
+	return min(seg.Memsz, seg.Filesz)
+}
+
+// probeSegment checks that there is data at offset in seg.
+func (f *File) probeSegment(seg *Segment, offset uint64) error {
+	var n int
+	var err error
+	if f.customAddressReader {
+		n, err = f.cr.ReadAtAddr(make([]byte, 1), seg.Addr+offset)
+	} else {
+		if seg.Offset > math.MaxInt64 || offset > math.MaxInt64-seg.Offset {
+			return fmt.Errorf("file offset %#x+%#x overflows", seg.Offset, offset)
+		}
+		n, err = f.cr.ReadAt(make([]byte, 1), int64(seg.Offset+offset))
+	}
+	if n == 1 {
+		return nil
+	}
+	return fmt.Errorf("failed to read its last byte: %v", err)
+}
+
+// pointerRunEnd returns the offset at which the last byte of a run's pointers
+// ends. Like dyld, it refuses a pointer outside the limit bytes of its segment.
+func pointerRunEnd(limit, offset, count, stride, size uint64) (uint64, error) {
+	if limit < size || offset > limit-size {
+		return 0, fmt.Errorf("pointer at offset %#x is outside the %#x bytes of data",
+			offset, limit)
+	}
+	room, step, highest := limit-size-offset, stride, offset
+	if int64(stride) < 0 { // the run goes down from offset
+		room, step = offset, -stride
+	}
+	if count > 1 && (step < size || count-1 > room/step) {
+		return 0, fmt.Errorf("run of %d pointers from offset %#x with stride %d "+
+			"overlaps or is outside the %#x bytes of data",
+			count, offset, int64(stride), limit)
+	}
+	if int64(stride) > 0 {
+		highest += (count - 1) * stride
+	}
+	return highest + size, nil
+}
+
+// readSegmentPointer reads the pointer of size bytes, 4 or 8, at offset in seg.
+func (f *File) readSegmentPointer(seg *Segment, offset, size uint64) (uint64, error) {
+	if seg.Offset > math.MaxInt64 || offset > math.MaxInt64-seg.Offset {
+		return 0, fmt.Errorf("failed to read pointer: file offset %#x+%#x overflows",
+			seg.Offset, offset)
+	}
+	if _, err := f.cr.Seek(int64(seg.Offset+offset), io.SeekStart); err != nil {
+		return 0, fmt.Errorf("failed to read pointer: %v", err)
+	}
+	var buf [8]byte
+	if _, err := io.ReadFull(f.cr, buf[:size]); err != nil {
+		return 0, fmt.Errorf("failed to read pointer: %v", err)
+	}
+	if size == 4 {
+		return uint64(f.ByteOrder.Uint32(buf[:])), nil
+	}
+	return f.ByteOrder.Uint64(buf[:]), nil
+}
+
 func (f *File) parseBinds(r *bytes.Reader, kind types.BindKind) ([]types.Bind, error) {
-	p := bindParser{f: f, r: r, segs: f.Segments(), bind: types.Bind{Kind: kind}}
+	p := bindParser{
+		f: f, r: r, segs: f.Segments(), bind: types.Bind{Kind: kind}, runs: pointerRuns{f: f},
+	}
 	for {
 		b, err := r.ReadByte()
 		if err == io.EOF {
@@ -51,6 +187,7 @@ type bindParser struct {
 	seg   *Segment // nil until an opcode selects one
 	bind  types.Bind
 	binds []types.Bind
+	runs  pointerRuns
 
 	threaded     bool         // DO_BIND fills ordinalTable instead of binding
 	ordinalTable []types.Bind // binds that threaded chains refer to by ordinal
@@ -160,16 +297,40 @@ func (p *bindParser) doBind(opcode, imm byte) error {
 
 // bindSlots binds count pointers, skipping skip bytes after each.
 func (p *bindParser) bindSlots(count, skip uint64) error {
-	if count > 0 && p.seg == nil {
+	if count == 0 {
+		return nil
+	}
+	if p.seg == nil {
 		return fmt.Errorf("bind opcode at segment offset %#x before any segment is set",
 			p.bind.SegOffset)
+	}
+	stride := skip + p.f.pointerSize()
+	if err := p.checkSlots(count, stride); err != nil {
+		return fmt.Errorf("bind opcode: %w", err)
 	}
 	for ; count > 0; count-- {
 		if sec := p.f.FindSectionForVMAddr(p.seg.Addr + p.bind.SegOffset); sec != nil {
 			p.bind.Section = sec.Name
 		}
 		p.binds = append(p.binds, p.bind)
-		p.bind.SegOffset += skip + p.f.pointerSize()
+		p.bind.SegOffset += stride
+	}
+	return nil
+}
+
+// checkSlots checks count pointers that start stride bytes apart. One pointer can
+// be in the zero-filled end of the segment, because a bind does not read its value.
+// A run of several needs file data, which is what bounds their number.
+func (p *bindParser) checkSlots(count, stride uint64) error {
+	if count > 1 {
+		return p.runs.add(p.seg, p.bind.SegOffset, count, stride)
+	}
+	end, err := pointerRunEnd(p.seg.Memsz, p.bind.SegOffset, 1, stride, p.f.pointerSize())
+	if err == nil {
+		err = checkAddrRange(p.seg.Addr, end)
+	}
+	if err != nil {
+		return fmt.Errorf("segment %s: %w", p.seg.Name, err)
 	}
 	return nil
 }
@@ -199,10 +360,9 @@ func (p *bindParser) bindChain() error {
 			p.bind.SegOffset)
 	}
 	for {
-		var ptr uint64
-		p.f.cr.Seek(int64(p.seg.Offset+p.bind.SegOffset), io.SeekStart)
-		if err := binary.Read(p.f.cr, p.f.ByteOrder, &ptr); err != nil {
-			return fmt.Errorf("failed to read pointer: %v", err)
+		ptr, err := p.readChainPointer()
+		if err != nil {
+			return fmt.Errorf("threaded bind: %w", err)
 		}
 		if ptr&(1<<62) != 0 { // a bind, whose ordinal is bits [0..15]
 			ord := ptr & 0xFFFF
@@ -223,6 +383,21 @@ func (p *bindParser) bindChain() error {
 	}
 }
 
+// readChainPointer reads the pointer at the current address, which must be one
+// that no other chain has used up.
+func (p *bindParser) readChainPointer() (uint64, error) {
+	const size = 8 // whatever the image's pointer size is
+	end, err := p.runs.end(p.seg, p.bind.SegOffset, 1, 0, size)
+	if err != nil {
+		return 0, err
+	}
+	ptr, err := p.f.readSegmentPointer(p.seg, p.bind.SegOffset, size)
+	if err != nil {
+		return 0, err
+	}
+	return ptr, p.runs.take(p.seg, 1, size, end)
+}
+
 func readUlebPair(r *bytes.Reader) (first, second uint64, err error) {
 	first, err = trie.ReadUleb128(r)
 	if err != nil {
@@ -233,7 +408,7 @@ func readUlebPair(r *bytes.Reader) (first, second uint64, err error) {
 }
 
 func (f *File) parseRebase(r *bytes.Reader) ([]types.Rebase, error) {
-	p := rebaseParser{f: f, r: r, segs: f.Segments()}
+	p := rebaseParser{f: f, r: r, segs: f.Segments(), runs: pointerRuns{f: f}}
 	for {
 		b, err := r.ReadByte()
 		if err == io.EOF {
@@ -260,6 +435,7 @@ type rebaseParser struct {
 	seg     *Segment // nil until an opcode selects one
 	rebase  types.Rebase
 	rebases []types.Rebase
+	runs    pointerRuns
 }
 
 func (p *rebaseParser) apply(opcode, imm byte) error {
@@ -321,20 +497,29 @@ func (p *rebaseParser) doRebase(opcode, imm byte) error {
 
 // rebaseSlots rebases count pointers, skipping skip bytes after each.
 func (p *rebaseParser) rebaseSlots(count, skip uint64) error {
-	if count > 0 && p.seg == nil {
+	if count == 0 {
+		return nil
+	}
+	if p.seg == nil {
 		return fmt.Errorf("rebase opcode at segment offset %#x before any segment is set",
 			p.rebase.Offset)
 	}
+	size := p.f.pointerSize()
+	stride := skip + size
+	if err := p.runs.add(p.seg, p.rebase.Offset, count, stride); err != nil {
+		return fmt.Errorf("rebase opcode: %w", err)
+	}
 	for ; count > 0; count-- {
-		p.f.cr.Seek(int64(p.seg.Offset+p.rebase.Offset), io.SeekStart)
-		if err := binary.Read(p.f.cr, p.f.ByteOrder, &p.rebase.Value); err != nil {
-			return fmt.Errorf("failed to read pointer: %v", err)
+		value, err := p.f.readSegmentPointer(p.seg, p.rebase.Offset, size)
+		if err != nil {
+			return err
 		}
+		p.rebase.Value = value
 		if sec := p.f.FindSectionForVMAddr(p.seg.Addr + p.rebase.Offset); sec != nil {
 			p.rebase.Section = sec.Name
 		}
 		p.rebases = append(p.rebases, p.rebase)
-		p.rebase.Offset += skip + p.f.pointerSize()
+		p.rebase.Offset += stride
 	}
 	return nil
 }

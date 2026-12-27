@@ -14,6 +14,7 @@ type DyldChainedFixups struct {
 	Starts         []DyldChainedStarts
 	Imports        []DcfImport
 	fixups         map[uint64]Fixup // keyed by target file offset
+	walked         walkedFixups
 	r              *bytes.Reader
 	sr             types.MachoReader
 	bo             binary.ByteOrder
@@ -159,6 +160,16 @@ type DyldChainedStarts struct {
 	PageStarts  []DCPtrStart
 	ChainStarts []uint16
 	Fixups      []Fixup
+
+	placed   bool   // SetSegment was called
+	dataSize uint64 // of the segment's data in the file, if placed
+}
+
+// SetSegment sets the file offset of the segment and the size of its data there.
+// After that, fixups that do not fit in the data are refused.
+func (s *DyldChainedStarts) SetSegment(offset, size uint64) {
+	s.SegmentOffset = offset
+	s.placed, s.dataSize = true, size
 }
 
 type segmentRange struct {

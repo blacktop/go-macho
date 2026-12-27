@@ -312,191 +312,135 @@ func toOID(data []byte) string {
 	return oidStr.String()
 }
 
-func evalExpression(r *bytes.Reader, syntaxLevel int) (string, error) {
-	var op exprOp
+// expressionLeaf prints an operation that has no expressions as operands.
+type expressionLeaf struct {
+	format   string
+	operands operandReaders
+}
 
-	err := binary.Read(r, binary.BigEndian, &op)
+type operandReaders []func(*bytes.Reader) (string, error)
+
+func getDataString(r *bytes.Reader) (string, error) {
+	data, err := getData(r)
+	return string(data), err
+}
+
+func getOIDString(r *bytes.Reader) (string, error) {
+	data, err := getData(r)
 	if err != nil {
 		return "", err
 	}
+	return toOID(data), nil
+}
 
-	switch op {
-	case opFalse:
-		return "never", nil
-	case opTrue:
-		return "always", nil
-	case opIdent:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("identifier \"%s\"", data), nil
-	case opAppleAnchor:
-		return "anchor apple", nil
-	case opAppleGenericAnchor:
-		return "anchor apple generic", nil
-	case opAnchorHash:
-		slot, err := getCertSlot(r)
-		if err != nil {
-			return "", err
-		}
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		} // TODO data is a hashData str
-		return fmt.Sprintf("certificate %s = %s", slot, data), nil
-	case opInfoKeyValue:
-		dot, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		} // TODO dot is a dot str
-		return fmt.Sprintf("info[%s] = %s", dot, data), nil
-	case opAnd:
-		var out string
-		if syntaxLevel < slAnd {
-			out += "("
-		}
-		part, err := evalExpression(r, slAnd)
-		if err != nil {
-			return "", err
-		}
-		out += part
-		out += " and "
-		part, err = evalExpression(r, slAnd)
-		if err != nil {
-			return "", err
-		}
-		out += part
-		if syntaxLevel < slAnd {
-			out += ")"
-		}
-		return out, nil
-	case opOr:
-		var out string
-		if syntaxLevel < slOr {
-			out += "("
-		}
-		part, err := evalExpression(r, slOr)
-		if err != nil {
-			return "", err
-		}
-		out += part
-		out += " or "
-		part, err = evalExpression(r, slOr)
-		if err != nil {
-			return "", err
-		}
-		out += part
-		if syntaxLevel < slOr {
-			out += ")"
-		}
-		return out, nil
-	case opNot:
-		part, err := evalExpression(r, slPrimary)
-		if err != nil {
-			return "", err
-		}
-		return "! " + part, nil
-	case opCDHash:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		} // TODO data is a hashData str
-		return fmt.Sprintf(" cdhash %s", data), nil
-	case opInfoKeyField:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		match, err := getMatch(r)
-		if err != nil {
-			return "", err
-		} // TODO data is a dot str
-		return fmt.Sprintf("info[%s] %s", data, match), nil
-	case opEntitlementField:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		match, err := getMatch(r)
-		if err != nil {
-			return "", err
-		} // TODO data is a dot str
-		return fmt.Sprintf("entitlement[%s] %s", data, match), nil
-	case opCertField:
-		slot, err := getCertSlot(r)
-		if err != nil {
-			return "", err
-		}
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		match, err := getMatch(r)
-		if err != nil {
-			return "", err
-		} // TODO data is a dot str
-		return fmt.Sprintf("certificate %s[%s] %s", slot, data, match), nil
-	case opCertGeneric:
-		slot, err := getCertSlot(r)
-		if err != nil {
-			return "", err
-		}
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		match, err := getMatch(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("certificate %s[field.%s] %s", slot, toOID(data), match), nil
-	case opCertPolicy:
-		slot, err := getCertSlot(r)
-		if err != nil {
-			return "", err
-		}
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		match, err := getMatch(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("certificate %s [policy.%s] %s", slot, toOID(data), match), nil
-	case opTrustedCert:
-		slot, err := getCertSlot(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("certificate %s trusted", slot), nil
-	case opTrustedCerts:
-		return "anchor trusted", nil
-	case opNamedAnchor:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("anchor apple %s", string(data)), nil
-	case opNamedCode:
-		data, err := getData(r)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("(%s)", string(data)), nil
-	default:
-		if (op & opGenericFalse) != 0 {
-			return fmt.Sprintf(" false /* opcode %d */", op & ^opFlagMask), nil
-		} else if (op & opGenericSkip) != 0 {
-			return fmt.Sprintf(" /* opcode %d */", op & ^opFlagMask), nil
-		}
-		return fmt.Sprintf("OPCODE %d NOT UNDERSTOOD (ending print)", op), nil
+// TODO: some of the data operands are hashes or dot strings
+var expressionLeaves = map[exprOp]expressionLeaf{
+	opFalse:              {"never", nil},
+	opTrue:               {"always", nil},
+	opIdent:              {"identifier \"%s\"", operandReaders{getDataString}},
+	opAppleAnchor:        {"anchor apple", nil},
+	opAppleGenericAnchor: {"anchor apple generic", nil},
+	opAnchorHash:         {"certificate %s = %s", operandReaders{getCertSlot, getDataString}},
+	opInfoKeyValue:       {"info[%s] = %s", operandReaders{getDataString, getDataString}},
+	opCDHash:             {" cdhash %s", operandReaders{getDataString}},
+	opInfoKeyField:       {"info[%s] %s", operandReaders{getDataString, getMatch}},
+	opEntitlementField:   {"entitlement[%s] %s", operandReaders{getDataString, getMatch}},
+	opCertField: {"certificate %s[%s] %s",
+		operandReaders{getCertSlot, getDataString, getMatch}},
+	opCertGeneric: {"certificate %s[field.%s] %s",
+		operandReaders{getCertSlot, getOIDString, getMatch}},
+	opCertPolicy: {"certificate %s [policy.%s] %s",
+		operandReaders{getCertSlot, getOIDString, getMatch}},
+	opTrustedCert:  {"certificate %s trusted", operandReaders{getCertSlot}},
+	opTrustedCerts: {"anchor trusted", nil},
+	opNamedAnchor:  {"anchor apple %s", operandReaders{getDataString}},
+	opNamedCode:    {"(%s)", operandReaders{getDataString}},
+}
+
+func evalLeaf(r *bytes.Reader, op exprOp) (string, error) {
+	leaf, ok := expressionLeaves[op]
+	if !ok {
+		return unknownOperation(op), nil
 	}
+	operands := make([]any, len(leaf.operands))
+	for i, read := range leaf.operands {
+		operand, err := read(r)
+		if err != nil {
+			return "", err
+		}
+		operands[i] = operand
+	}
+	return fmt.Sprintf(leaf.format, operands...), nil
+}
+
+func unknownOperation(op exprOp) string {
+	switch {
+	case op&opGenericFalse != 0:
+		return fmt.Sprintf(" false /* opcode %d */", op & ^opFlagMask)
+	case op&opGenericSkip != 0:
+		return fmt.Sprintf(" /* opcode %d */", op & ^opFlagMask)
+	default:
+		return fmt.Sprintf("OPCODE %d NOT UNDERSTOOD (ending print)", op)
+	}
+}
+
+// expressionPart is a part of an expression that is still to be printed: text,
+// or else the next expression in the blob.
+type expressionPart struct {
+	text        string
+	syntaxLevel int // of the expression
+}
+
+// operatorParts returns the parts of the operation in reverse order, or nil if
+// its operands are not expressions.
+func operatorParts(op exprOp, syntaxLevel int) []expressionPart {
+	var level int
+	var infix string
+	switch op {
+	case opNot:
+		return []expressionPart{{syntaxLevel: slPrimary}, {text: "! "}}
+	case opAnd:
+		level, infix = slAnd, " and "
+	case opOr:
+		level, infix = slOr, " or "
+	default:
+		return nil
+	}
+	parts := []expressionPart{{syntaxLevel: level}, {text: infix}, {syntaxLevel: level}}
+	if syntaxLevel < level {
+		return append(append([]expressionPart{{text: ")"}}, parts...), expressionPart{text: "("})
+	}
+	return parts
+}
+
+// evalExpression prints the expression at r. It keeps the parts to print on its
+// own stack, which each 4-byte operation in the blob makes at most 4 deeper, so
+// nesting cannot exhaust the goroutine's.
+func evalExpression(r *bytes.Reader, syntaxLevel int) (string, error) {
+	var out strings.Builder
+	stack := []expressionPart{{syntaxLevel: syntaxLevel}}
+	for len(stack) > 0 {
+		part := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if part.text != "" {
+			out.WriteString(part.text)
+			continue
+		}
+		var op exprOp
+		if err := binary.Read(r, binary.BigEndian, &op); err != nil {
+			return "", err
+		}
+		if parts := operatorParts(op, part.syntaxLevel); parts != nil {
+			stack = append(stack, parts...)
+			continue
+		}
+		leaf, err := evalLeaf(r, op)
+		if err != nil {
+			return "", err
+		}
+		out.WriteString(leaf)
+	}
+	return out.String(), nil
 }
 
 // evalRequirement evaluates the expression in the body of one requirement blob.
@@ -560,21 +504,21 @@ func requirementBody(payload []byte, indexEnd, offset uint64) ([]byte, error) {
 }
 
 // parseRequirement evaluates the requirement blob that entry points to and
-// returns it with its codesign prefix.
-func parseRequirement(payload []byte, indexEnd uint64, entry Requirements) (string, error) {
+// returns it with its codesign prefix, and the size of its expression.
+func parseRequirement(payload []byte, indexEnd uint64, entry Requirements) (string, int, error) {
 	prefix, err := requirementPrefix(entry.Type)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	body, err := requirementBody(payload, indexEnd, uint64(entry.Offset))
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", entry.Type, err)
+		return "", 0, fmt.Errorf("%s: %w", entry.Type, err)
 	}
 	detail, err := evalRequirement(bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("%s at offset %#x: %w", entry.Type, entry.Offset, err)
+		return "", 0, fmt.Errorf("%s at offset %#x: %w", entry.Type, entry.Offset, err)
 	}
-	return prefix + detail, nil
+	return prefix + detail, len(body), nil
 }
 
 // ParseRequirementSet decodes every requirement in a requirements set, given
@@ -601,10 +545,16 @@ func ParseRequirementSet(hdr RequirementsBlob, payload []byte) ([]Requirement, e
 		return nil, err
 	}
 	reqs := make([]Requirement, 0, count)
+	expressionsSize := 0
 	for _, entry := range entries {
-		detail, err := parseRequirement(payload, headerSize+indexSize, entry)
+		detail, size, err := parseRequirement(payload, headerSize+indexSize, entry)
 		if err != nil {
 			return nil, err
+		}
+		// Each requirement has a blob of its own, so together they fit in the set.
+		if expressionsSize += size; expressionsSize > len(payload) {
+			return nil, fmt.Errorf("requirement blobs overlap: the first %d have %d bytes "+
+				"of expressions but the set has %d", len(reqs)+1, expressionsSize, len(payload))
 		}
 		reqs = append(reqs, Requirement{RequirementsBlob: hdr, Requirements: entry, Detail: detail})
 	}
@@ -623,7 +573,8 @@ func ParseRequirements(r *bytes.Reader, reqs Requirements) (string, error) {
 	}
 	// the caller has read at least this entry from the set's index
 	indexEnd := uint64(binary.Size(RequirementsBlob{}) + binary.Size(Requirements{}))
-	return parseRequirement(payload, indexEnd, reqs)
+	detail, _, err := parseRequirement(payload, indexEnd, reqs)
+	return detail, err
 }
 
 // CreateRequirements creates a requirements set cs blob

@@ -40,6 +40,7 @@ func (dcf *DyldChainedFixups) Parse() (*DyldChainedFixups, error) {
 	}
 
 	dcf.fixups = make(map[uint64]Fixup)
+	dcf.walked = walkedFixups{}
 	for segIdx := range dcf.Starts {
 		dcf.Starts[segIdx].Fixups = dcf.Starts[segIdx].Fixups[:0]
 		if err := dcf.walkSegmentChains(segIdx); err != nil {
@@ -150,11 +151,24 @@ func (dcf *DyldChainedFixups) readSegInfoOffsets() ([]uint32, error) {
 	if err := binary.Read(dcf.r, dcf.bo, &segCount); err != nil {
 		return nil, err
 	}
+	if err := dcf.checkTable("segment offsets", segCount, uint32(0)); err != nil {
+		return nil, err
+	}
 	segInfoOffsets := make([]uint32, segCount)
 	if err := binary.Read(dcf.r, dcf.bo, &segInfoOffsets); err != nil {
 		return nil, err
 	}
 	return segInfoOffsets, nil
+}
+
+// checkTable checks that the rest of the payload can hold count entries.
+func (dcf *DyldChainedFixups) checkTable(name string, count uint32, entry any) error {
+	size := uint64(count) * uint64(binary.Size(entry))
+	if left := uint64(dcf.r.Len()); size > left {
+		return fmt.Errorf("%d %s take %d bytes but the payload has %d left",
+			count, name, size, left)
+	}
+	return nil
 }
 
 // parseSegmentStarts reads a dyld_chained_starts_in_segment. PageStarts gets
@@ -167,12 +181,13 @@ func (dcf *DyldChainedFixups) parseSegmentStarts(
 	if segInfoOffset == 0 { // the segment has no fixups
 		return nil
 	}
-	if _, err := dcf.r.Seek(int64(dcf.StartsOffset+segInfoOffset), io.SeekStart); err != nil {
-		return fmt.Errorf("failed to seek to starts offset %d: %v",
-			dcf.StartsOffset+segInfoOffset, err)
+	offset := int64(dcf.StartsOffset) + int64(segInfoOffset)
+	if _, err := dcf.r.Seek(offset, io.SeekStart); err != nil {
+		return fmt.Errorf("failed to seek to starts offset %d: %v", offset, err)
 	}
 	if err := binary.Read(dcf.r, dcf.bo, &start.DyldChainedStartsInSegment); err != nil {
-		return err
+		return fmt.Errorf("failed to read the starts at offset %d of the %d-byte payload: %w",
+			offset, dcf.r.Size(), err)
 	}
 
 	start.PageStarts = make([]DCPtrStart, start.PageCount)
@@ -291,7 +306,7 @@ func (dcf *DyldChainedFixups) Rebase(offset uint64, preferredLoadAddress uint64)
 	}
 	dcf.PointerFormat = start.PointerFormat
 
-	raw, err := dcf.readRawPointer(start.PointerFormat, offset)
+	raw, err := dcf.readFixup(start, offset)
 	if err != nil {
 		return 0, err
 	}
@@ -413,33 +428,97 @@ func (dcf *DyldChainedFixups) decodeRebaseTarget(
 	}
 }
 
-func (dcf *DyldChainedFixups) walkDcFixupChain(segIdx int, pageIndex uint16, offsetInPage DCPtrStart) error {
+func (dcf *DyldChainedFixups) walkDcFixupChain(
+	segIdx int, pageIndex uint16, offsetInPage DCPtrStart,
+) error {
 	start := &dcf.Starts[segIdx]
 	step, ok := stride(start.PointerFormat)
 	if !ok {
 		return fmt.Errorf("unsupported pointer chain format: %d", start.PointerFormat)
 	}
 
-	pageContentStart := start.SegmentOffset + uint64(pageIndex)*uint64(start.PageSize)
-	fixupLocation := pageContentStart + uint64(offsetInPage)
-	for {
-		raw, err := dcf.readRawPointer(start.PointerFormat, fixupLocation)
+	page, err := start.pageOffset(pageIndex)
+	if err != nil {
+		return err
+	}
+	for offset := uint64(offsetInPage); ; {
+		if err := start.checkInPage(page, offset); err != nil {
+			return err
+		}
+		raw, err := dcf.readFixup(start, page+offset)
 		if err != nil {
 			return err
 		}
-		if err := dcf.addFixup(start, raw, fixupLocation); err != nil {
+		if err := dcf.addFixup(start, raw, page+offset); err != nil {
 			return err
 		}
 		next := chainNext(start.PointerFormat, raw)
 		if next == 0 {
 			return nil
 		}
-		fixupLocation += next * step
+		offset += next * step
 	}
+}
+
+// pageOffset returns where a page of the segment starts.
+func (s *DyldChainedStarts) pageOffset(index uint16) (uint64, error) {
+	offset := uint64(index) * uint64(s.PageSize)
+	if s.SegmentOffset > ^uint64(0)-offset-uint64(s.PageSize) {
+		return 0, fmt.Errorf("page %d of the segment at offset %#x is past the largest offset",
+			index, s.SegmentOffset)
+	}
+	return s.SegmentOffset + offset, nil
+}
+
+// checkInPage checks that the fixup at offset starts in the page that starts at
+// page. It can end in the next one: kernels have 8-byte fixups that are only
+// 4-byte aligned, and those of an x86-64 kernel cache need no alignment.
+// checkInSegment checks where it ends.
+func (s *DyldChainedStarts) checkInPage(page, offset uint64) error {
+	if offset >= uint64(s.PageSize) {
+		return fmt.Errorf(
+			"chain leaves the page at %#x: fixup at page offset %#x but page size %#x",
+			page, offset, s.PageSize)
+	}
+	return nil
+}
+
+// checkInSegment checks that all size bytes of the fixup at the file offset
+// location are data of the segment.
+func (s *DyldChainedStarts) checkInSegment(location, size uint64) error {
+	if s.placed && (size > s.dataSize || location-s.SegmentOffset > s.dataSize-size) {
+		return fmt.Errorf("%d-byte fixup at %#x is outside the %#x bytes of data "+
+			"of the segment at %#x", size, location, s.dataSize, s.SegmentOffset)
+	}
+	return nil
+}
+
+// walkedFixups bounds the fixups that walking the chains can yield.
+type walkedFixups struct {
+	size uint64 // total size of the pointers walked so far
+	end  uint64 // largest offset at which one of them ends
+}
+
+// add checks that the pointers walked so far, with the one of size bytes at
+// offset, fit in front of the largest offset at which one of them ends. They do
+// unless chains share pointers, and then a small payload can list a chain
+// thousands of times.
+func (w *walkedFixups) add(offset, size uint64) error {
+	w.size += size
+	w.end = max(w.end, offset+size)
+	if w.size > w.end {
+		return fmt.Errorf("chains repeat or overlap fixups: up to the one at %#x they take "+
+			"%d bytes but end at offset %d", offset, w.size, w.end)
+	}
+	return nil
 }
 
 // addFixup records the fixup that raw encodes, and indexes rebases by target.
 func (dcf *DyldChainedFixups) addFixup(start *DyldChainedStarts, raw, fixupLocation uint64) error {
+	size := uint64(pointerSize(start.PointerFormat))
+	if err := dcf.walked.add(fixupLocation, size); err != nil {
+		return err
+	}
 	fixup, err := dcf.decodeFixup(start.PointerFormat, raw, fixupLocation)
 	if err != nil {
 		return err
@@ -469,6 +548,15 @@ func chainNext(format DCPtrKind, raw uint64) uint64 {
 	default:
 		return DcpArm64eNext(raw)
 	}
+}
+
+// readFixup reads the raw fixup at the file offset location in start's segment.
+func (dcf *DyldChainedFixups) readFixup(start *DyldChainedStarts, location uint64) (uint64, error) {
+	size := uint64(pointerSize(start.PointerFormat))
+	if err := start.checkInSegment(location, size); err != nil {
+		return 0, err
+	}
+	return dcf.readRawPointer(start.PointerFormat, location)
 }
 
 func (dcf *DyldChainedFixups) readRawPointer(format DCPtrKind, offset uint64) (uint64, error) {
@@ -545,6 +633,10 @@ func (dcf *DyldChainedFixups) readImportTable() ([]Import, error) {
 }
 
 func readImports[T Import](dcf *DyldChainedFixups) ([]Import, error) {
+	var entry T
+	if err := dcf.checkTable("imports", dcf.ImportsCount, entry); err != nil {
+		return nil, err
+	}
 	table := make([]T, dcf.ImportsCount)
 	if err := binary.Read(dcf.r, dcf.bo, &table); err != nil {
 		return nil, err
@@ -844,7 +936,7 @@ func (dcf *DyldChainedFixups) checkChainForOffset(start *DyldChainedStarts, page
 
 	for {
 		fixupLocation := pageContentStart + currentOffset
-		raw, err := dcf.readRawPointer(start.PointerFormat, fixupLocation)
+		raw, err := dcf.readFixup(start, fixupLocation)
 		if err != nil {
 			return false, nil, err
 		}

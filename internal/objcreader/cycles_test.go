@@ -3,6 +3,9 @@ package objcreader_test
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -208,6 +211,25 @@ func TestObjCEmptyPreattachedList(t *testing.T) {
 	}
 }
 
+func TestObjCPreattachedListPastFile(t *testing.T) {
+	for _, tc := range []struct {
+		count uint32
+		want  string
+	}{
+		{1000, "no file data at address 0x2a00 with size 0x1f48"},
+		{1<<32 - 1, "count too large: 4294967295"},
+	} {
+		f, data := issue93SelectionFixture(t)
+		writeLETestData(t, data[0x1700:], objc.ClassRO64{
+			Flags: objc.RO_ROOT, NameVMAddr: 0x15a0, BaseMethodsVMAddr: 0x2a00 | 1,
+		})
+		writeLETestData(t, data[0x1a00:], objc.EntryList{Entsize: 8, Count: tc.count})
+		if _, err := f.GetObjCClass(0x2600); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%d entries: err = %v, want %q", tc.count, err, tc.want)
+		}
+	}
+}
+
 // The class that is the Isa of both protocols is read before them.
 func TestObjCAdoptedProtocolIsa(t *testing.T) {
 	const adopted = uint64(0x1460)
@@ -312,4 +334,175 @@ func TestObjCProtoReferencesShareAdoptedProtocols(t *testing.T) {
 	if again, _, _ := threeProtoReferences(t, f); inner(again).Name != "Shared" {
 		t.Error("a later call returned the caller's change")
 	}
+}
+
+// largePreattachedListFixture has a class whose methods are the last of count
+// preattached lists. The other entries are zero. The file ends cut bytes before
+// the entries do.
+func largePreattachedListFixture(t *testing.T, count uint32, cut int) *macho.File {
+	t.Helper()
+	const list, methods, entrySize = 0x3000, 0x2500, 8 // the list is appended
+	f, data := issue93SelectionFixture(t)
+	end := list + binary.Size(objc.EntryList{}) + int(count)*entrySize
+	size := uint64(end - 0x2000)
+	data = append(data, make([]byte, end-list)...)
+	writeLETestData(t, data[0x1700:], objc.ClassRO64{
+		Flags: objc.RO_ROOT, NameVMAddr: 0x15a0, BaseMethodsVMAddr: list | 1,
+	})
+	writeLETestData(t, data[list-0x1000:], objc.EntryList{Entsize: entrySize, Count: count})
+	last := end - entrySize
+	writeLETestData(t, data[last-0x1000:], int64(methods-last)<<16)
+	segment := f.Segment("__DATA")
+	segment.Memsz, segment.Filesz = size, size
+	return reopenFixture(t, f, data[:len(data)-cut])
+}
+
+func requireOrdinaryClass(t *testing.T, class *objc.Class) {
+	t.Helper()
+	if class.Name != "Ordinary" || len(class.InstanceMethods) != 1 ||
+		class.InstanceMethods[0].Name != "performAction" {
+		t.Errorf("class = %+v", class)
+	}
+}
+
+func TestObjCPreattachedListCount(t *testing.T) {
+	for _, count := range []uint32{1, 2, 1<<20 + 1} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			class, err := largePreattachedListFixture(t, count, 0).GetObjCClass(0x2600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireOrdinaryClass(t, class)
+		})
+	}
+}
+
+func TestObjCPreattachedListTruncated(t *testing.T) {
+	const count = 1<<20 + 1
+	_, err := largePreattachedListFixture(t, count, 1).GetObjCClass(0x2600)
+	if err == nil || !strings.Contains(err.Error(), "failed to read the last of 1048577 entries") {
+		t.Errorf("file cut in the last entry: err = %v", err)
+	}
+	f := largePreattachedListFixture(t, count, 0)
+	f.Segment("__DATA").Filesz--
+	_, err = f.GetObjCClass(0x2600)
+	if err == nil || !strings.Contains(err.Error(), "entry_list_t count too large: 1048577: "+
+		"no file data at address 0x3000 with size 0x800010") {
+		t.Errorf("segment cut in the last entry: err = %v", err)
+	}
+}
+
+// The list ends past the largest address.
+func TestObjCPreattachedListWraps(t *testing.T) {
+	const list = 1<<64 - 0x100
+	data := make([]byte, 0x1000)
+	copy(data[0x200:], "Wrapped\x00")
+	writeLETestData(t, data[0x300:], objc.ClassRO64{NameVMAddr: 0x200, BaseMethodsVMAddr: list | 1})
+	writeLETestData(t, data[0x400:], objc.ObjcClass64{DataVMAddrAndFastFlags: 0x300})
+	writeLETestData(t, data[0x500:], objc.EntryList{Entsize: 8, Count: 1<<32 - 1})
+	vma := &types.VMAddrConverter{VMAddr2Offet: func(addr uint64) (uint64, error) {
+		if addr >= list {
+			return addr - list + 0x500, nil
+		}
+		return addr, nil
+	}}
+	reader := types.NewCustomSectionReader(bytes.NewReader(data), vma, 0, int64(len(data)))
+	f := newObjCTestFile(t, data, objcSection("__DATA", "__objc_classlist"))
+	f = reopenFixture(t, f, data, macho.FileConfig{CacheReader: reader})
+	_, err := f.GetObjCClass(0x400)
+	if err == nil || !strings.Contains(err.Error(), "count too large: 4294967295: file data range "+
+		"at address 0xffffffffffffff00 with size 0x800000000 overflows") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// endReader returns err with the data of a read that reaches the end of the
+// file, less the last cut bytes.
+type endReader struct {
+	*bytes.Reader
+	cut int
+	err error
+}
+
+func (r endReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.Reader.ReadAt(p, off)
+	if n == len(p) && off+int64(n) == r.Size() {
+		return n - r.cut, r.err
+	}
+	return n, err
+}
+
+// preattachedListAtEOF returns an image whose last 8 bytes are the only entry of
+// the preattached list that has the methods of the class at 0x2600.
+func preattachedListAtEOF(t *testing.T) []byte {
+	t.Helper()
+	f, data := issue93SelectionFixture(t)
+	header := types.FileHeader{
+		Magic: types.Magic64, CPU: types.CPUArm64, Type: types.MH_EXECUTE, NCommands: 2,
+	}
+	header.SizeCommands = header.NCommands * uint32(binary.Size(types.Segment64{}))
+	off := header.Put(data, binary.LittleEndian)
+	for _, segment := range f.Segments() {
+		segment.Len, segment.Nsect = uint32(binary.Size(types.Segment64{})), 0
+		off += segment.Put64(data[off:], binary.LittleEndian)
+	}
+	writeLETestData(t, data[0x1700:], objc.ClassRO64{
+		Flags: objc.RO_ROOT, NameVMAddr: 0x15a0, BaseMethodsVMAddr: 0x2ff0 | 1,
+	})
+	writeLETestData(t, data[0x1ff0:], objc.EntryList{Entsize: 8, Count: 1})
+	writeLETestData(t, data[0x1ff8:], int64(0x2500-0x2ff8)<<16)
+	return data
+}
+
+func requireLastEntryError(t *testing.T, err, cause error) {
+	t.Helper()
+	want := "failed to read the last of 1 entries at 0x2ff8: " + cause.Error()
+	if err == nil || !strings.HasSuffix(err.Error(), want) {
+		t.Errorf("err = %v, want %q", err, want)
+	}
+}
+
+func TestObjCPreattachedListAtEOF(t *testing.T) {
+	data := preattachedListAtEOF(t)
+	broken := errors.New("broken disk")
+	for _, tc := range []struct {
+		name string
+		cut  int
+		err  error
+		want error
+	}{
+		{name: "all data"},
+		{name: "all data and EOF", err: io.EOF},
+		{name: "all data and another error", err: broken, want: broken},
+		{name: "short", cut: 1, want: io.ErrUnexpectedEOF},
+		{name: "short and EOF", cut: 1, err: io.EOF, want: io.EOF},
+		{name: "short and another error", cut: 1, err: broken, want: broken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := macho.NewFile(endReader{bytes.NewReader(data), tc.cut, tc.err})
+			if err != nil {
+				t.Fatal(err)
+			}
+			class, err := f.GetObjCClass(0x2600)
+			if tc.want != nil {
+				requireLastEntryError(t, err, tc.want)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireOrdinaryClass(t, class)
+		})
+	}
+}
+
+// The file itself ends one byte before the entry does.
+func TestObjCPreattachedListCutAtEOF(t *testing.T) {
+	data := preattachedListAtEOF(t)
+	f, err := macho.NewFile(bytes.NewReader(data[:len(data)-1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.GetObjCClass(0x2600)
+	requireLastEntryError(t, err, io.EOF)
 }

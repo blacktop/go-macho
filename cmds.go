@@ -2104,65 +2104,109 @@ func (n *Note) Write(buf *bytes.Buffer, o binary.ByteOrder) error {
 }
 func (n *Note) String() string {
 	var note string
-	padding := strings.Repeat(" ", 7)
 	owner := string(bytes.Trim(n.DataOwner[:], "\x00"))
 	switch owner {
 	case "addrable bits":
-		var version uint32
-		if err := binary.Read(bytes.NewReader(n.Data), n.bo, &version); err == nil {
-			switch version {
-			case 3:
-				var addrableBits types.NoteAddrableBitsV3
-				if err := binary.Read(bytes.NewReader(n.Data), n.bo, &addrableBits); err == nil {
-					note = fmt.Sprintf("%sAddrableBits: version=%d, num_bits=%d", padding, version, addrableBits.NumAddrBits)
-				}
-			case 4:
-				var addrableBits types.NoteAddrableBitsV4
-				if err := binary.Read(bytes.NewReader(n.Data), n.bo, &addrableBits); err == nil {
-					note = fmt.Sprintf("%sAddrableBits: version=%d, lo_bits=%d, hi_bits=%d", padding, version, addrableBits.LoAddrBits, addrableBits.HiAddrBits)
-				}
-			}
-		}
+		note = n.addrableBits()
 	case "all image infos":
-		var imgs []types.NoteAllImageInfosImage
-		r := bytes.NewReader(n.Data)
-		var allImageInfos types.NoteAllImageInfos
-		if err := binary.Read(r, n.bo, &allImageInfos); err == nil {
-			note = fmt.Sprintf("%sAllImageInfos: version=%d img_count=%d", padding, allImageInfos.Version, allImageInfos.InfoArrayCount)
-			entries := make([]types.NoteAllImageInfosImageEntry, allImageInfos.InfoArrayCount)
-			if err := binary.Read(r, n.bo, &entries); err == nil {
-				for _, entry := range entries {
-					var img types.NoteAllImageInfosImage
-					img.Entry = entry
-					segs := make([]types.NoteAllImageInfosSegmentVmaddr, entry.SegmentCount)
-					if err := binary.Read(r, n.bo, &segs); err == nil {
-						img.Segments = segs
-					}
-					imgs = append(imgs, img)
-				}
-				for i := 0; i < int(allImageInfos.InfoArrayCount); i++ {
-					if name, err := readString(r); err == nil {
-						imgs[i].Name = name
-					}
-				}
-				note += "\n"
-			}
-		}
-		for _, img := range imgs {
-			note += fmt.Sprintf("%s%#x: uuid=%s '%s'\n", strings.Repeat(" ", 9), img.Entry.LoadAddress, img.Entry.UUID, img.Name)
-			for _, seg := range img.Segments {
-				note += fmt.Sprintf("%s%#x %s\n", strings.Repeat(" ", 11), seg.VmAddr, string(bytes.Trim(seg.Name[:], "\x00")))
-			}
-		}
-		note = strings.TrimSuffix(note, "\n")
+		note = n.allImageInfos()
 	}
 
-	base := fmt.Sprintf("offset=0x%08x-0x%08x size=%3d DataOwner: %q", n.Offset, n.Offset+n.Size, n.Size, owner)
+	base := fmt.Sprintf("offset=0x%08x-0x%08x size=%3d DataOwner: %q",
+		n.Offset, n.Offset+n.Size, n.Size, owner)
 	if note == "" {
 		return base
 	}
 	return base + "\n" + note
 }
+
+// addrableBits describes the data, or returns an empty string if it cannot be read.
+func (n *Note) addrableBits() string {
+	const prefix = "       AddrableBits: version="
+	r := bytes.NewReader(n.Data)
+	var version uint32
+	if err := binary.Read(r, n.bo, &version); err != nil {
+		return ""
+	}
+	r.Seek(0, io.SeekStart)
+	switch version {
+	case 3:
+		var bits types.NoteAddrableBitsV3
+		if err := binary.Read(r, n.bo, &bits); err == nil {
+			return fmt.Sprintf("%s%d, num_bits=%d", prefix, version, bits.NumAddrBits)
+		}
+	case 4:
+		var bits types.NoteAddrableBitsV4
+		if err := binary.Read(r, n.bo, &bits); err == nil {
+			return fmt.Sprintf("%s%d, lo_bits=%d, hi_bits=%d",
+				prefix, version, bits.LoAddrBits, bits.HiAddrBits)
+		}
+	}
+	return ""
+}
+
+// allImageInfos describes the data, or returns an empty string if it cannot be read.
+func (n *Note) allImageInfos() string {
+	r := bytes.NewReader(n.Data)
+	var infos types.NoteAllImageInfos
+	if err := binary.Read(r, n.bo, &infos); err != nil {
+		return ""
+	}
+	var note strings.Builder
+	fmt.Fprintf(&note, "       AllImageInfos: version=%d img_count=%d",
+		infos.Version, infos.InfoArrayCount)
+	for _, img := range n.readImageInfos(r, infos.InfoArrayCount) {
+		fmt.Fprintf(&note, "\n         %#x: uuid=%s '%s'",
+			img.Entry.LoadAddress, img.Entry.UUID, img.Name)
+		for _, seg := range img.Segments {
+			fmt.Fprintf(&note, "\n           %#x %s",
+				seg.VmAddr, string(bytes.Trim(seg.Name[:], "\x00")))
+		}
+	}
+	return note.String()
+}
+
+// readImageInfos reads the image entries, then the segments of each image and
+// then the name of each one.
+func (n *Note) readImageInfos(r *bytes.Reader, count uint32) []types.NoteAllImageInfosImage {
+	entries, err := readNoteRecords[types.NoteAllImageInfosImageEntry](r, n.bo, count)
+	if err != nil {
+		return nil
+	}
+	imgs := make([]types.NoteAllImageInfosImage, len(entries))
+	for i, entry := range entries {
+		imgs[i].Entry = entry
+		segs, err := readNoteRecords[types.NoteAllImageInfosSegmentVmaddr](
+			r, n.bo, entry.SegmentCount)
+		if err == nil {
+			imgs[i].Segments = segs
+		}
+	}
+	for i := range imgs {
+		if name, err := readString(r); err == nil {
+			imgs[i].Name = name
+		}
+	}
+	return imgs
+}
+
+// readNoteRecords reads count records. If r holds fewer, it skips to the end of
+// r, because what follows the records cannot be found then.
+func readNoteRecords[T any](r *bytes.Reader, bo binary.ByteOrder, count uint32) ([]T, error) {
+	var record T
+	size, left := binary.Size(record), r.Len()
+	if uint64(count) > uint64(left/size) {
+		r.Reset(nil)
+		return nil, fmt.Errorf("%d records of %d bytes do not fit in the %d bytes left",
+			count, size, left)
+	}
+	records := make([]T, count)
+	if err := binary.Read(r, bo, records); err != nil {
+		return nil, fmt.Errorf("failed to read %d records: %w", count, err)
+	}
+	return records, nil
+}
+
 func (n *Note) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		LoadCmd   string `json:"load_cmd"`
@@ -2405,61 +2449,77 @@ func ParseFunctionVariants(data []byte, bo binary.ByteOrder) (*types.FuncVarData
 		return &types.FuncVarData{}, nil
 	}
 
-	// Read table offsets
+	size := uint64(tableCount) * uint64(binary.Size(uint32(0)))
+	if size > uint64(r.Len()) {
+		return nil, fmt.Errorf(
+			"offsets of %d function variant tables take %d bytes but %d are left",
+			tableCount, size, r.Len())
+	}
 	tableOffsets := make([]uint32, tableCount)
-	for i := uint32(0); i < tableCount; i++ {
-		if err := binary.Read(r, bo, &tableOffsets[i]); err != nil {
-			return nil, fmt.Errorf("failed to read table offset %d: %v", i, err)
-		}
+	if err := binary.Read(r, bo, tableOffsets); err != nil {
+		return nil, fmt.Errorf("failed to read table offsets: %v", err)
 	}
 
+	return parseFunctionVariantTables(data, tableOffsets, bo)
+}
+
+// parseFunctionVariantTables parses the table at each offset in data.
+func parseFunctionVariantTables(
+	data []byte, offsets []uint32, bo binary.ByteOrder,
+) (*types.FuncVarData, error) {
 	result := &types.FuncVarData{
-		Tables: make([]types.FuncVarTable, tableCount),
+		Tables: make([]types.FuncVarTable, len(offsets)),
 	}
-
-	// Parse each table
-	for i, offset := range tableOffsets {
-		if int(offset) >= len(data) {
+	entries := 0
+	for i, offset := range offsets {
+		if uint64(offset) >= uint64(len(data)) {
 			return nil, fmt.Errorf("table %d offset %d exceeds data size %d", i, offset, len(data))
 		}
-
-		tableReader := bytes.NewReader(data[offset:])
-
-		var kind uint32
-		if err := binary.Read(tableReader, bo, &kind); err != nil {
-			return nil, fmt.Errorf("failed to read table %d kind: %v", i, err)
+		table, err := parseFunctionVariantTable(data[offset:], bo)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read table %d: %v", i, err)
 		}
-
-		var count uint32
-		if err := binary.Read(tableReader, bo, &count); err != nil {
-			return nil, fmt.Errorf("failed to read table %d count: %v", i, err)
+		// Each offset has a table of its own, so together they fit in the data.
+		if entries += len(table.Entries); entries > len(data)/funcVarEntrySize {
+			return nil, fmt.Errorf("function variant tables overlap: the first %d have %d entries "+
+				"of %d bytes but the data has %d bytes", i+1, entries, funcVarEntrySize, len(data))
 		}
-
-		result.Tables[i] = types.FuncVarTable{
-			Kind:    types.FuncVarTableKind(kind),
-			Entries: make([]types.FuncVarEntry, count),
-		}
-
-		// Read entries
-		for j := uint32(0); j < count; j++ {
-			var impl uint32
-			if err := binary.Read(tableReader, bo, &impl); err != nil {
-				return nil, fmt.Errorf("failed to read table %d entry %d impl: %v", i, j, err)
-			}
-
-			var flagBits [4]uint8
-			if _, err := io.ReadFull(tableReader, flagBits[:]); err != nil {
-				return nil, fmt.Errorf("failed to read table %d entry %d flags: %v", i, j, err)
-			}
-
-			result.Tables[i].Entries[j] = types.FuncVarEntry{
-				Impl:        impl,
-				FlagBitNums: flagBits,
-			}
-		}
+		result.Tables[i] = table
 	}
 
 	return result, nil
+}
+
+const funcVarEntrySize = 8 // the implementation and four flag bit numbers
+
+// parseFunctionVariantTable parses the table at the start of data.
+func parseFunctionVariantTable(data []byte, bo binary.ByteOrder) (types.FuncVarTable, error) {
+	r := bytes.NewReader(data)
+	var table types.FuncVarTable
+	var kind, count uint32
+	if err := binary.Read(r, bo, &kind); err != nil {
+		return table, fmt.Errorf("failed to read kind: %v", err)
+	}
+	if err := binary.Read(r, bo, &count); err != nil {
+		return table, fmt.Errorf("failed to read count: %v", err)
+	}
+	size := uint64(count) * funcVarEntrySize
+	if size > uint64(r.Len()) {
+		return table, fmt.Errorf("%d entries take %d bytes but %d are left", count, size, r.Len())
+	}
+
+	table.Kind = types.FuncVarTableKind(kind)
+	table.Entries = make([]types.FuncVarEntry, count)
+	for i := range table.Entries {
+		entry := &table.Entries[i]
+		if err := binary.Read(r, bo, &entry.Impl); err != nil {
+			return table, fmt.Errorf("failed to read entry %d impl: %v", i, err)
+		}
+		if _, err := io.ReadFull(r, entry.FlagBitNums[:]); err != nil {
+			return table, fmt.Errorf("failed to read entry %d flags: %v", i, err)
+		}
+	}
+	return table, nil
 }
 
 /*******************************************************************************
