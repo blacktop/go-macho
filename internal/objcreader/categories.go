@@ -44,12 +44,9 @@ func (f *Reader) GetObjCCategories() ([]objc.Category, error) {
 
 // readSectionPointers reads a section that holds an array of raw pointers.
 func (f *Reader) readSectionPointers(sec *types.Section) ([]uint64, error) {
-	if err := f.DataReader().SeekToAddr(sec.Addr); err != nil {
-		return nil, fmt.Errorf("failed to seek to %s addr %#x: %v", sec.Name, sec.Addr, err)
-	}
-	data := make([]byte, sec.Size)
-	if err := binary.Read(f.DataReader(), f.ByteOrder(), data); err != nil {
-		return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
+	data, err := f.readSection(sec)
+	if err != nil {
+		return nil, err
 	}
 	ptrs := make([]uint64, sec.Size/f.PointerSize())
 	if err := binary.Read(bytes.NewReader(data), f.ByteOrder(), &ptrs); err != nil {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"unsafe"
 
+	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/go-macho/types/objc"
 )
 
@@ -194,68 +195,58 @@ func (f *Reader) GetObjCMethodLists() ([]objc.Method, error) {
 		return nil, err
 	}
 
-	var methods []objc.Method
-	var methodList objc.MethodList
-	var nextMethodListOffset uint64
-
-	if sec := f.Section("__TEXT", "__objc_methlist"); sec != nil {
-		if err := f.DataReader().SeekToAddr(sec.Addr); err != nil {
-			return nil, fmt.Errorf("failed to seek to %s addr %#x: %v", sec.Name, sec.Addr, err)
-		}
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.DataReader(), f.ByteOrder(), dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewReader(dat)
-
-		var mladdrs []uint64
-
-		for {
-			currOffset, _ := r.Seek(0, io.SeekCurrent)
-			currAddr := sec.Addr + uint64(currOffset)
-
-			err := binary.Read(r, f.ByteOrder(), &methodList)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return nil, fmt.Errorf("failed to read method_list_t: %v", err)
-			}
-
-			mladdrs = append(mladdrs, currAddr)
-			currOffset, _ = r.Seek(0, io.SeekCurrent)
-
-			if methodList.UsesRelativeOffsets() {
-				nextMethodListOffset = uint64(currOffset +
-					int64(methodList.Count)*int64(binary.Size(objc.RelativeMethodT{})))
-				nextMethodListOffset += nextMethodListOffset % f.PointerSize() // pointer align
-			} else {
-				nextMethodListOffset = uint64(currOffset +
-					int64(methodList.Count)*int64(binary.Size(objc.MethodT{})))
-				nextMethodListOffset += nextMethodListOffset % f.PointerSize() // pointer align
-			}
-			// skip to next method_list_t
-			if _, err := r.Seek(int64(nextMethodListOffset), io.SeekStart); err != nil {
-				return nil, fmt.Errorf("failed to seek to next method_list_t: %v", err)
-			}
-		}
-
-		for _, mladdr := range mladdrs {
-			if err := f.ForEachMethod(mladdr, func(u uint64, m objc.Method, b *bool) {
-				methods = append(methods, m)
-			}); err != nil {
-				return nil, fmt.Errorf(
-					"failed to read methods for method_list_t at vmaddr %#x: %v",
-					mladdr, err)
-			}
-		}
-	} else {
+	sec := f.Section("__TEXT", "__objc_methlist")
+	if sec == nil {
 		return nil, fmt.Errorf(
 			"macho does not contain __objc_methlist section: %w",
 			ErrObjcSectionNotFound)
 	}
-
+	mladdrs, err := f.methodListAddrs(sec)
+	if err != nil {
+		return nil, err
+	}
+	var methods []objc.Method
+	for _, mladdr := range mladdrs {
+		if err := f.ForEachMethod(mladdr, func(u uint64, m objc.Method, b *bool) {
+			methods = append(methods, m)
+		}); err != nil {
+			return nil, fmt.Errorf(
+				"failed to read methods for method_list_t at vmaddr %#x: %v",
+				mladdr, err)
+		}
+	}
 	return methods, nil
+}
+
+// methodListAddrs returns the address of each method_list_t in sec.
+func (f *Reader) methodListAddrs(sec *types.Section) ([]uint64, error) {
+	dat, err := f.readSection(sec)
+	if err != nil {
+		return nil, err
+	}
+	var addrs []uint64
+	r := bytes.NewReader(dat)
+	for {
+		offset, _ := r.Seek(0, io.SeekCurrent)
+		var methodList objc.MethodList
+		err := binary.Read(r, f.ByteOrder(), &methodList)
+		if err == io.EOF {
+			return addrs, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read method_list_t: %v", err)
+		}
+		addrs = append(addrs, sec.Addr+uint64(offset))
+
+		entrySize := binary.Size(objc.MethodT{})
+		if methodList.UsesRelativeOffsets() {
+			entrySize = binary.Size(objc.RelativeMethodT{})
+		}
+		next, _ := r.Seek(0, io.SeekCurrent)
+		next += int64(methodList.Count) * int64(entrySize)
+		next += next % int64(f.PointerSize()) // pointer align
+		if _, err := r.Seek(next, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("failed to seek to next method_list_t: %v", err)
+		}
+	}
 }

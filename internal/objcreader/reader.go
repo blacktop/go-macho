@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"sync"
 
+	"github.com/blacktop/go-macho/internal/saferio"
 	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/go-macho/types/objc"
 )
@@ -154,13 +156,52 @@ func (f *Reader) readOptionalObjCData(addr uint64, data []byte) (bool, error) {
 // readObjCBytes requires the caller to validate the complete address range.
 func (f *Reader) readObjCBytes(addr uint64, data []byte) error {
 	n, err := f.DataReader().ReadAtAddr(data, addr)
-	if err != nil {
-		return err
+	if err == io.EOF && n == len(data) { // the range ends at the end of the data
+		return nil
 	}
-	if n != len(data) {
+	if err == nil && n != len(data) {
 		return io.ErrUnexpectedEOF
 	}
-	return nil
+	return err
+}
+
+// readSection reads the data of a section. The size is only what the file
+// declares, so memory grows with the data that is really there. An empty section
+// can start where its segment ends, which is not an address of the segment.
+func (f *Reader) readSection(sec *types.Section) ([]byte, error) {
+	if sec.Size == 0 {
+		return []byte{}, nil
+	}
+	if err := f.DataReader().SeekToAddr(sec.Addr); err != nil {
+		return nil, fmt.Errorf("failed to seek to %s addr %#x: %v", sec.Name, sec.Addr, err)
+	}
+	return f.readSectionHere(sec)
+}
+
+// readSectionHere is readSection for a reader that is at the section already.
+func (f *Reader) readSectionHere(sec *types.Section) ([]byte, error) {
+	data, err := saferio.ReadData(f.DataReader(), sec.Size)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s.%s data (%#x bytes): %v",
+			sec.Seg, sec.Name, sec.Size, err)
+	}
+	return data, nil
+}
+
+// addrReaderAt reads at offsets from a virtual address.
+type addrReaderAt struct {
+	f    *Reader
+	addr uint64
+}
+
+func (r addrReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if end := uint64(off) + uint64(len(p)); end > 0 && end-1 > math.MaxUint64-r.addr {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if err := r.f.readObjCBytes(r.addr+uint64(off), p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func (f *Reader) PutObjC(addr uint64, obj any) {

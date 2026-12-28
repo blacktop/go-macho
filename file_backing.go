@@ -2,9 +2,39 @@ package macho
 
 import (
 	"fmt"
+	"io"
+	"slices"
 
 	"github.com/blacktop/go-macho/types"
 )
+
+// isUnmapped reports whether the segment has data in the file but takes up no
+// memory, like the __DWARF of a Go binary. The address of such a segment and of
+// its sections is that of other data, or of none: only file offsets locate them.
+func (s *Segment) isUnmapped() bool { return s.Memsz == 0 && s.Filesz > 0 }
+
+// sectionReader returns a reader of the data of sec, a section of s. In an
+// unmapped segment, a section whose data is not in the segment has none to read.
+func (s *Segment) sectionReader(r types.MachoReader, sec *types.Section) *io.SectionReader {
+	offset, size := uint64(sec.Offset), int64(sec.Size)
+	if s.isUnmapped() && sec.Size > 0 {
+		if offset >= s.Offset && offset-s.Offset <= s.Filesz &&
+			sec.Size <= s.Filesz-(offset-s.Offset) {
+			return io.NewSectionReader(r, int64(offset), size)
+		}
+		if !isZeroFill(sec) {
+			return io.NewSectionReader(unreadable{fmt.Errorf(
+				"section %s.%s: %#x bytes at offset %#x are outside the data of segment %s",
+				sec.Seg, sec.Name, sec.Size, offset, s.Name)}, 0, size)
+		}
+	}
+	return io.NewSectionReader(&addrReaderAt{r, sec.Addr}, 0, size)
+}
+
+// unreadable is an io.ReaderAt for data that is known not to exist.
+type unreadable struct{ err error }
+
+func (u unreadable) ReadAt([]byte, int64) (int, error) { return 0, u.err }
 
 func (f *File) segmentForFileAddress(address uint64) *Segment {
 	for _, load := range f.Loads {
@@ -14,6 +44,45 @@ func (f *File) segmentForFileAddress(address uint64) *Segment {
 		}
 	}
 	return nil
+}
+
+// sectionForFileAddress returns the section that has address in memory.
+func (f *File) sectionForFileAddress(address uint64) *types.Section {
+	for _, sec := range f.Sections {
+		if address >= sec.Addr && address-sec.Addr < sec.Size && !f.inUnmappedSegment(sec) {
+			return sec
+		}
+	}
+	return nil
+}
+
+// sectionsIn returns the part of f.Sections that seg contains, whatever segment
+// the headers of the sections name.
+func (f *File) sectionsIn(seg *Segment) []*types.Section {
+	count := uint64(len(f.Sections))
+	first := min(uint64(seg.Firstsect), count)
+	return f.Sections[first:min(first+uint64(seg.Nsect), count)]
+}
+
+// segmentWithSection returns the segment whose load command contains sec, whatever
+// segment the header of sec names.
+func (f *File) segmentWithSection(sec *types.Section) *Segment {
+	for _, seg := range f.Segments() {
+		if slices.Contains(f.sectionsIn(seg), sec) {
+			return seg
+		}
+	}
+	return nil
+}
+
+func (f *File) inUnmappedSegment(sec *types.Section) bool {
+	for _, load := range f.Loads {
+		seg, ok := load.(*Segment)
+		if ok && seg.isUnmapped() && slices.Contains(f.sectionsIn(seg), sec) {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *File) getOffset(address uint64) (uint64, error) {
@@ -97,6 +166,10 @@ func zeroFillOverlaps(sec *types.Section, addr, size uint64) bool {
 	} else if sec.Addr-addr >= size {
 		return false
 	}
+	return isZeroFill(sec)
+}
+
+func isZeroFill(sec *types.Section) bool {
 	return sec.Flags.IsZerofill() || sec.Flags.IsGbZerofill() ||
 		sec.Flags.IsThreadLocalZerofill()
 }

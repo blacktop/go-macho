@@ -89,28 +89,10 @@ func (f *Reader) GetObjCImageInfo() (*objc.ImageInfo, error) {
 		return nil, err
 	}
 
-	var imgInfo objc.ImageInfo
 	for _, s := range f.SegmentNames() {
 		if strings.HasPrefix(s, "__DATA") {
 			if sec := f.Section(s, "__objc_imageinfo"); sec != nil {
-				off, err := f.GetOffset(sec.Addr)
-				if err != nil {
-					return nil, fmt.Errorf("failed to convert vmaddr: %v", err)
-				}
-				if _, err := f.DataReader().Seek(int64(off), io.SeekStart); err != nil {
-					return nil, fmt.Errorf("failed to seek to %s addr %#x: %v", sec.Name, sec.Addr, err)
-				}
-
-				dat := make([]byte, sec.Size)
-				if err := binary.Read(f.DataReader(), f.ByteOrder(), dat); err != nil {
-					return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-				}
-
-				if err := binary.Read(bytes.NewReader(dat), f.ByteOrder(), &imgInfo); err != nil {
-					return nil, fmt.Errorf("failed to read %T: %v", imgInfo, err)
-				}
-
-				return &imgInfo, nil
+				return f.readImageInfo(sec)
 			}
 		}
 	}
@@ -119,43 +101,33 @@ func (f *Reader) GetObjCImageInfo() (*objc.ImageInfo, error) {
 		ErrObjcSectionNotFound)
 }
 
+func (f *Reader) readImageInfo(sec *types.Section) (*objc.ImageInfo, error) {
+	off, err := f.GetOffset(sec.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert vmaddr: %v", err)
+	}
+	if _, err := f.DataReader().Seek(int64(off), io.SeekStart); err != nil {
+		return nil, fmt.Errorf("failed to seek to %s addr %#x: %v", sec.Name, sec.Addr, err)
+	}
+	dat, err := f.readSectionHere(sec)
+	if err != nil {
+		return nil, err
+	}
+	var imgInfo objc.ImageInfo
+	if err := binary.Read(bytes.NewReader(dat), f.ByteOrder(), &imgInfo); err != nil {
+		return nil, fmt.Errorf("failed to read %T: %v", imgInfo, err)
+	}
+	return &imgInfo, nil
+}
+
 // GetObjCClassNames returns a map of section data virtual memory address to their class names
 func (f *Reader) GetObjCClassNames() (map[uint64]string, error) {
 	if err := f.ensureObjCNonFragileRuntime("GetObjCClassNames"); err != nil {
 		return nil, err
 	}
 
-	class2vmaddr := make(map[uint64]string)
-
 	// Names for locally implemented classes
-	if sec := f.Section("__TEXT", "__objc_classname"); sec != nil {
-		if err := f.DataReader().SeekToAddr(sec.Addr); err != nil {
-			return nil, fmt.Errorf("failed to seek to %s addr %#x: %v", sec.Name, sec.Addr, err)
-		}
-
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.DataReader(), f.ByteOrder(), dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewBuffer(dat)
-
-		for {
-			s, err := r.ReadString('\x00')
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return nil, fmt.Errorf("failed to read from class name string pool: %v", err)
-			}
-
-			if len(strings.Trim(s, "\x00")) > 0 && types.IsASCII(strings.Trim(s, "\x00")) {
-				class2vmaddr[sec.Addr+(sec.Size-uint64(r.Len()+len(s)))] = strings.Trim(s, "\x00")
-			}
-		}
-	}
-
-	return class2vmaddr, nil
+	return f.readStringPool("__objc_classname")
 }
 
 // GetObjCMethodNames returns a map of section data virtual memory addresses to their method names
@@ -164,35 +136,31 @@ func (f *Reader) GetObjCMethodNames() (map[uint64]string, error) {
 		return nil, err
 	}
 
-	meth2vmaddr := make(map[uint64]string)
-
 	// Method names for locally implemented methods
-	if sec := f.Section("__TEXT", "__objc_methname"); sec != nil {
-		if err := f.DataReader().SeekToAddr(sec.Addr); err != nil {
-			return nil, fmt.Errorf("failed to seek to %s addr %#x: %v", sec.Name, sec.Addr, err)
-		}
+	return f.readStringPool("__objc_methname")
+}
 
-		dat := make([]byte, sec.Size)
-		if err := binary.Read(f.DataReader(), f.ByteOrder(), dat); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
-		}
-
-		r := bytes.NewBuffer(dat)
-
-		for {
-			s, err := r.ReadString('\x00')
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return nil, fmt.Errorf("failed to read from method name string pool: %v", err)
-			}
-
-			if len(strings.Trim(s, "\x00")) > 0 && types.IsASCII(strings.Trim(s, "\x00")) {
-				meth2vmaddr[sec.Addr+(sec.Size-uint64(r.Len()+len(s)))] = strings.Trim(s, "\x00")
-			}
-		}
+// readStringPool returns the ASCII strings of a __TEXT section by address.
+func (f *Reader) readStringPool(name string) (map[uint64]string, error) {
+	names := make(map[uint64]string)
+	sec := f.Section("__TEXT", name)
+	if sec == nil {
+		return names, nil
 	}
-
-	return meth2vmaddr, nil
+	dat, err := f.readSection(sec)
+	if err != nil {
+		return nil, err
+	}
+	addr := sec.Addr
+	for {
+		s, rest, ok := bytes.Cut(dat, []byte{0})
+		if !ok {
+			return names, nil
+		}
+		if len(s) > 0 && types.IsASCII(string(s)) {
+			names[addr] = string(s)
+		}
+		addr += uint64(len(s)) + 1
+		dat = rest
+	}
 }

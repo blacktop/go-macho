@@ -722,7 +722,7 @@ func (d *loadDecoder) segment64() (Load, error) {
 
 func (d *loadDecoder) addSection(s *Segment, sh *types.Section) error {
 	cr := d.f.cr
-	sh.SetReaders(cr, io.NewSectionReader(&addrReaderAt{cr, sh.Addr}, 0, int64(sh.Size)))
+	sh.SetReaders(cr, s.sectionReader(cr, sh))
 	if err := d.f.pushSection(sh, cr); err != nil {
 		return err
 	}
@@ -1321,8 +1321,12 @@ func (a *addrReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // readAddrRange reads size bytes at addr. It can read them in several parts,
-// each through its own address.
+// each through its own address. An empty range needs no data, so it can also
+// start where its segment ends.
 func (f *File) readAddrRange(addr, size uint64) ([]byte, error) {
+	if size == 0 {
+		return []byte{}, nil
+	}
 	if err := checkAddrRange(addr, size); err != nil {
 		return nil, err
 	}
@@ -1377,7 +1381,7 @@ func (f *File) GetVMAddress(offset uint64) (uint64, error) {
 
 func (f *File) getVMAddress(offset uint64) (uint64, error) {
 	for _, seg := range f.Segments() {
-		if offset >= seg.Offset && offset-seg.Offset < seg.Filesz {
+		if !seg.isUnmapped() && offset >= seg.Offset && offset-seg.Offset < seg.Filesz {
 			delta := offset - seg.Offset
 			if seg.Addr > math.MaxUint64-delta {
 				return 0, fmt.Errorf("address of offset %#x in segment %s overflows",
@@ -1386,7 +1390,7 @@ func (f *File) getVMAddress(offset uint64) (uint64, error) {
 			return seg.Addr + delta, nil
 		}
 	}
-	return 0, fmt.Errorf("offset %#x not within any segment's file offset range", offset)
+	return 0, fmt.Errorf("offset %#x not within any mapped segment's file offset range", offset)
 }
 
 // GetBaseAddress returns the MachO's preferred load address
@@ -1974,9 +1978,46 @@ func (f *File) GetSectionsForSegment(name string) []*types.Section {
 
 // Section returns the section with the given name in the given segment,
 // or nil if no such section exists.
+//
+// The segment is the one that the section's own header names. If the file has
+// no segment of that name, or if the name belongs to another section already, it
+// is the segment that contains the section.
 func (f *File) Section(segment, section string) *types.Section {
-	for _, sec := range f.Sections {
-		if sec.Seg == segment && sec.Name == section {
+	if sec := f.sectionByHeader(segment, section); sec != nil {
+		return sec
+	}
+	return f.foreignSection(segment, section)
+}
+
+// sectionByHeader returns the section whose own header has the given names. If
+// there are several, the one that the segment contains goes first.
+func (f *File) sectionByHeader(segment, section string) *types.Section {
+	named := func(sec *types.Section) bool { return sec.Seg == segment && sec.Name == section }
+	first := slices.IndexFunc(f.Sections, named)
+	if first < 0 {
+		return nil
+	}
+	if seg := f.Segment(segment); seg != nil {
+		contained := f.sectionsIn(seg)
+		if i := slices.IndexFunc(contained, named); i >= 0 {
+			return contained[i]
+		}
+	}
+	return f.Sections[first]
+}
+
+// foreignSection returns a section by the name of the segment that contains it,
+// if the segment that the section's own header names does not lead to it.
+func (f *File) foreignSection(segment, section string) *types.Section {
+	seg := f.Segment(segment)
+	if seg == nil || segment == "" { // An object file has one unnamed segment.
+		return nil
+	}
+	for _, sec := range f.sectionsIn(seg) {
+		if sec.Name != section {
+			continue
+		}
+		if f.Segment(sec.Seg) == nil || f.sectionByHeader(sec.Seg, section) != sec {
 			return sec
 		}
 	}
@@ -2010,12 +2051,7 @@ func (f *File) FindSectionForVMAddr(vmAddr uint64) *types.Section {
 			}
 		}
 	}
-	for _, sec := range f.Sections {
-		if vmAddr >= sec.Addr && vmAddr-sec.Addr < sec.Size {
-			return sec
-		}
-	}
-	return nil
+	return f.sectionForFileAddress(vmAddr)
 }
 
 // UUID returns the UUID load command, or nil if no UUID exists.

@@ -45,15 +45,22 @@ type segMapInfo struct {
 	New        segInfo
 	OrigMemsz  uint64
 	OrigFilesz uint64
+	data       []byte // what exists of a cache __LINKEDIT (see fitCacheLinkedit)
 }
 
 func (i segMapInfo) LessThan(o segMapInfo) bool {
 	return i.Old.Start < o.Old.Start
 }
 
+// unmapped reports whether the source segment has data but takes up no memory.
+func (i segMapInfo) unmapped() bool { return i.OrigMemsz == 0 && i.OrigFilesz > 0 }
+
 func (i *segMapInfo) Move(offset uint64) {
 	i.New.Start += offset
 	i.New.End += offset
+	if i.unmapped() {
+		return
+	}
 	i.New.VirtStart += offset
 	i.New.VirtEnd += offset
 }
@@ -127,6 +134,9 @@ func (m exportSegMap) RemapAddress(address uint64) (uint64, error) {
 		}
 	}
 	for _, segInfo := range m {
+		if segInfo.unmapped() { // Its address is that of other data, or of none.
+			continue
+		}
 		if segInfo.Old.VirtStart <= address && address <= segInfo.Old.VirtEnd {
 			return segInfo.New.VirtStart + (address - segInfo.Old.VirtStart), nil
 		}
@@ -150,6 +160,37 @@ func (m exportSegMap) Lookup(name string) (segMapInfo, bool) {
 		}
 	}
 	return segMapInfo{}, false
+}
+
+// dataEnd returns the file offset at which the last segment with data ends. An
+// empty segment's file offset is not checked against the file, so it does not count.
+// The sum of the sizes can overflow even if every one of them is valid.
+func (m exportSegMap) dataEnd() (int, error) {
+	var end uint64
+	for _, info := range m {
+		if info.OrigFilesz == 0 {
+			continue
+		}
+		if info.New.Start < end || info.New.End < info.New.Start || info.New.End > math.MaxInt {
+			return 0, fmt.Errorf(
+				"segment %s cannot be at file offsets %#x-%#x after data up to %#x",
+				info.Name, info.New.Start, info.New.End, end)
+		}
+		end = info.New.End
+	}
+	return int(end), nil
+}
+
+// shrinkData reduces the data of segment i to its first size bytes and closes
+// the gap that this leaves in the file.
+func (m exportSegMap) shrinkData(i int, size, pageSize uint64) {
+	gap := pageAlign(m[i].OrigFilesz, pageSize) - pageAlign(size, pageSize)
+	m[i].OrigFilesz = size
+	m[i].New.End -= gap
+	for j := i + 1; j < len(m); j++ {
+		m[j].New.Start -= gap
+		m[j].New.End -= gap
+	}
 }
 
 func pageAlign(off, align uint64) uint64 {
@@ -304,53 +345,76 @@ func (f *File) createExportFileLayout(
 		)
 	}
 	// Initial Layout
-	var segMap exportSegMap
-	switch {
-	case pack:
-		segMap = f.createContiguousSegmentMap(baseAddress)
-		// Resize before cloning load commands so the exported section and
-		// segment metadata include the generated auth stubs.
-		f.resizeAuthStubs(segMap)
-	case f.FileHeader.Flags.DylibInCache():
-		segMap = f.createCacheAddressSegmentMap()
-	default:
-		var wellFormed bool
-		if segMap, wellFormed = f.createIdentitySegmentMap(); !wellFormed {
-			// E.g. an app spliced out of firmware: lay its segments out afresh.
-			segMap = f.createCacheAddressSegmentMap()
-		}
-	}
-
-	fileHeader := f.FileHeader
-
-	loads, err := f.optimizeLoadCommands(segMap, f.FileHeader.Flags.DylibInCache())
+	segMap, err := f.createExportSegmentMap(baseAddress, pack)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to optimize load commands: %w", err)
+		return nil, nil, nil, err
 	}
 
-	// Adjustments
-	fileHeader.Flags &= 0x7FFFFFFF // remove in-cache bit
-	if pack {
-		loads = addDyldChainedFixupsLoad(loads)
-		loads = addSplitSegmentInfoLoad(loads)
-		loads = orderLoadsLikeLinker(loads)
-	} else if f.FileHeader.Flags.DylibInCache() {
-		// Neither payload is reconstructed without references. In particular,
-		// older shared caches can carry invalid split-info offsets.
-		loads = removeLoad(loads, types.LC_DYLD_CHAINED_FIXUPS)
-		loads = removeLoad(loads, types.LC_SEGMENT_SPLIT_INFO)
+	loads, err := f.createExportLoads(segMap, pack)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	var loadData bytes.Buffer
 	if err := f.writeLoadCommands(&loadData, loads); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to write load commands: %w", err)
 	}
-	if uint64(len(loads)) > uint64(^uint32(0)) || uint64(loadData.Len()) > uint64(^uint32(0)) {
+	if uint64(max(len(loads), loadData.Len())) > math.MaxUint32 {
 		return nil, nil, nil, fmt.Errorf("exported load commands exceed Mach-O header limits")
 	}
+	fileHeader := f.FileHeader
+	fileHeader.Flags &= 0x7FFFFFFF // remove in-cache bit
 	fileHeader.NCommands = uint32(len(loads))
 	fileHeader.SizeCommands = uint32(loadData.Len())
 	return segMap, &fileHeader, loadData.Bytes(), nil
+}
+
+// createExportLoads returns the load commands of the exported image.
+func (f *File) createExportLoads(segMap exportSegMap, pack bool) ([]Load, error) {
+	inCache := f.Flags.DylibInCache()
+	if inCache {
+		if err := f.checkCachePayloads(segMap); err != nil {
+			return nil, err
+		}
+	}
+	loads, err := f.optimizeLoadCommands(segMap, inCache)
+	if err != nil {
+		return nil, fmt.Errorf("failed to optimize load commands: %w", err)
+	}
+	if pack {
+		loads = addDyldChainedFixupsLoad(loads)
+		loads = addSplitSegmentInfoLoad(loads)
+		loads = orderLoadsLikeLinker(loads)
+	} else if inCache {
+		// Neither payload is reconstructed without references. In particular,
+		// older shared caches can carry invalid split-info offsets.
+		loads = removeLoad(loads, types.LC_DYLD_CHAINED_FIXUPS)
+		loads = removeLoad(loads, types.LC_SEGMENT_SPLIT_INFO)
+	}
+	return loads, nil
+}
+
+// createExportSegmentMap returns the layout of the exported image. pack asks for a
+// contiguous one at baseAddress; otherwise the segments keep their addresses.
+func (f *File) createExportSegmentMap(baseAddress uint64, pack bool) (exportSegMap, error) {
+	if pack {
+		segMap := f.createContiguousSegmentMap(baseAddress)
+		if err := f.fitCacheLinkedit(segMap); err != nil {
+			return nil, err
+		}
+		// Resize before cloning load commands so the exported section and
+		// segment metadata include the generated auth stubs.
+		return segMap, f.resizeAuthStubs(segMap)
+	}
+	if f.Flags.DylibInCache() {
+		segMap := f.createCacheAddressSegmentMap()
+		return segMap, f.fitCacheLinkedit(segMap)
+	}
+	if segMap, wellFormed := f.createIdentitySegmentMap(); wellFormed {
+		return segMap, nil
+	}
+	// E.g. an app spliced out of firmware: lay its segments out afresh.
+	return f.createCacheAddressSegmentMap(), nil
 }
 
 func (f *File) createExportFile(
@@ -360,15 +424,15 @@ func (f *File) createExportFile(
 	if err != nil {
 		return nil, nil, err
 	}
-	var buf bytes.Buffer
-	// Pre-size the output from the last segment with data. An empty segment's
-	// file offset is not checked against the file, so it cannot size it.
-	for i := len(segMap) - 1; i >= 0; i-- {
-		if segMap[i].OrigFilesz > 0 {
-			buf.Grow(int(segMap[i].New.End))
-			break
-		}
+	if err := f.checkExportSegments(segMap); err != nil {
+		return nil, nil, err
 	}
+	size, err := segMap.dataEnd()
+	if err != nil {
+		return nil, nil, err
+	}
+	var buf bytes.Buffer
+	buf.Grow(size)
 
 	if err := fileHeader.Write(&buf, f.ByteOrder); err != nil {
 		return nil, nil, fmt.Errorf("failed to write file header to buffer: %v", err)
@@ -380,57 +444,11 @@ func (f *File) createExportFile(
 	// Write out segment data to buffer
 	// The map is in layout order: file order for an image exported onto itself,
 	// load command order otherwise.
-	for _, smi := range segMap {
-		seg := f.Segment(smi.Name)
-		if seg == nil || seg.Filesz == 0 {
-			continue
+	for i, smi := range segMap {
+		if err := f.writeExportSegment(&buf, smi, firstSection, endOfLoadsOffset); err != nil {
+			return nil, nil, err
 		}
-
-		// pad buffer to this segment's expected start offset
-		if uint64(buf.Len()) < smi.New.Start {
-			if _, err := buf.Write(make([]byte, smi.New.Start-uint64(buf.Len()))); err != nil {
-				return nil, nil, fmt.Errorf("failed to write pre-segment padding for %s: %v", seg.Name, err)
-			}
-		}
-
-		sizeToCopy := min(smi.OrigFilesz, smi.New.Size(false))
-		dat := make([]byte, sizeToCopy)
-		if n, err := f.readSegmentData(seg, dat); err != nil {
-			// Old shared caches give every image one __LINKEDIT that runs past
-			// the end of the cache file. It is rebuilt later, so the part that
-			// exists is enough.
-			truncatedLinkedit := f.Flags.DylibInCache() && seg.Name == "__LINKEDIT" &&
-				n > 0 && errors.Is(err, io.EOF)
-			if !truncatedLinkedit {
-				return nil, nil, err
-			}
-			slog.Debug("cache __LINKEDIT runs past the end of its file; exporting what exists",
-				"read", n, "declared", len(dat))
-		}
-
-		if seg.Name == "__TEXT" {
-			dataStart, err := textSegmentWriteStart(
-				firstSection, endOfLoadsOffset, uint64(len(dat)),
-			)
-			if err != nil {
-				return nil, nil, err
-			}
-			buf.Write(make([]byte, dataStart-endOfLoadsOffset))
-			if _, err := buf.Write(dat[dataStart:]); err != nil {
-				return nil, nil, fmt.Errorf("failed to write segment %s to export buffer: %v", seg.Name, err)
-			}
-		} else {
-			if _, err := buf.Write(dat); err != nil {
-				return nil, nil, fmt.Errorf("failed to write segment %s to export buffer: %v", seg.Name, err)
-			}
-		}
-
-		// pad to segment's page-aligned end
-		if uint64(buf.Len()) < smi.New.End {
-			if _, err := buf.Write(make([]byte, smi.New.End-uint64(buf.Len()))); err != nil {
-				return nil, nil, fmt.Errorf("failed to write post-segment padding for %s: %v", seg.Name, err)
-			}
-		}
+		segMap[i].data = nil // a cache __LINKEDIT can take up hundreds of megabytes
 	}
 
 	data := buf.Bytes()
@@ -440,6 +458,187 @@ func (f *File) createExportFile(
 	}
 
 	return data, exportFile, nil
+}
+
+// writeExportSegment writes the data of a segment at its place in the exported
+// file. The header and load commands, which end at endOfLoads, are written already.
+func (f *File) writeExportSegment(
+	buf *bytes.Buffer, smi segMapInfo, firstSection, endOfLoads uint64,
+) error {
+	seg := f.Segment(smi.Name)
+	if seg == nil || seg.Filesz == 0 {
+		return nil
+	}
+	dat, err := f.exportSegmentData(seg, smi)
+	if err != nil {
+		return err
+	}
+	padBuffer(buf, smi.New.Start)
+	if seg.Name == "__TEXT" {
+		dataStart, err := textSegmentWriteStart(firstSection, endOfLoads, uint64(len(dat)))
+		if err != nil {
+			return err
+		}
+		buf.Write(make([]byte, dataStart-endOfLoads))
+		dat = dat[dataStart:]
+	}
+	buf.Write(dat)
+	padBuffer(buf, smi.New.End) // page-aligned
+	return nil
+}
+
+// padBuffer appends zeros to buf until it is size bytes long.
+func padBuffer(buf *bytes.Buffer, size uint64) {
+	if n := uint64(buf.Len()); n < size {
+		buf.Write(make([]byte, size-n))
+	}
+}
+
+func (f *File) exportSegmentData(seg *Segment, smi segMapInfo) ([]byte, error) {
+	if smi.data != nil {
+		return smi.data, nil
+	}
+	dat := make([]byte, min(smi.OrigFilesz, smi.New.Size(false)))
+	if _, err := f.readSegmentData(seg, dat); err != nil {
+		return nil, err
+	}
+	return dat, nil
+}
+
+// fitCacheLinkedit reads the __LINKEDIT of a cache image and lays segMap out for
+// the data that exists. Old shared caches give every image one __LINKEDIT that
+// runs past the end of the cache file. It is rebuilt later, so the part that
+// exists is enough, unless a load command has its payload in the missing part: then
+// the export fails instead of making up the payload. If no part exists,
+// checkExportSegments rejects the image.
+func (f *File) fitCacheLinkedit(segMap exportSegMap) error {
+	for i := range segMap {
+		seg := f.Segment(segMap[i].Name)
+		declared := segMap[i].OrigFilesz
+		if seg == nil || !f.isCacheLinkedit(seg) || declared == 0 {
+			continue
+		}
+		dat, err := f.readExistingData(seg, declared)
+		if err != nil {
+			return err
+		}
+		size := uint64(len(dat))
+		if size == 0 {
+			continue
+		}
+		if size < declared {
+			slog.Debug("cache __LINKEDIT runs past the end of its file; exporting what exists",
+				"read", size, "declared", declared)
+		}
+		segMap[i].data = dat
+		segMap.shrinkData(i, size, f.pageSize())
+	}
+	return nil
+}
+
+// payloadRange is the place in the source file of data that a load command uses.
+type payloadRange struct{ offset, size uint64 }
+
+// lacksPayload reports whether p starts in the source segment but is not all in
+// the part of its data that exists.
+func (i segMapInfo) lacksPayload(p payloadRange) bool {
+	if p.size == 0 || p.offset < i.Old.Start || p.offset > i.Old.End {
+		return false
+	}
+	start := p.offset - i.Old.Start
+	return start > i.OrigFilesz || p.size > i.OrigFilesz-start
+}
+
+// checkCachePayloads makes sure that the part of a cache __LINKEDIT that exists has
+// the payloads that the export reads. Reading them from the new layout does not show
+// that: page padding and the next segment follow that part.
+func (f *File) checkCachePayloads(segMap exportSegMap) error {
+	linkedit, ok := segMap.Lookup("__LINKEDIT")
+	if !ok {
+		return nil
+	}
+	for _, load := range f.Loads {
+		for _, p := range f.cachePayloads(load) {
+			if linkedit.lacksPayload(p) {
+				return fmt.Errorf("%s data at %#x (%#x bytes) is past the end of the image's "+
+					"__LINKEDIT, which has %#x bytes at %#x",
+					load.Command(), p.offset, p.size, linkedit.OrigFilesz, linkedit.Old.Start)
+			}
+		}
+	}
+	return nil
+}
+
+// cachePayloads returns the link-edit data of load that the export of a cache image
+// reads. It does not read chained fixups or split info, which it drops or recreates.
+func (f *File) cachePayloads(load Load) []payloadRange {
+	switch l := load.(type) {
+	case *Symtab:
+		entrySize := binary.Size(types.Nlist32{})
+		if f.is64bit() {
+			entrySize = binary.Size(types.Nlist64{})
+		}
+		return []payloadRange{
+			{uint64(l.Symoff), uint64(l.Nsyms) * uint64(entrySize)},
+			{uint64(l.Stroff), uint64(l.Strsize)},
+		}
+	case *Dysymtab:
+		return []payloadRange{{uint64(l.Indirectsymoff), uint64(l.Nindirectsyms) * sizeOfInt32}}
+	case *DyldInfo:
+		return dyldInfoPayloads(&l.DyldInfoCmd)
+	case *DyldInfoOnly:
+		return dyldInfoPayloads(&l.DyldInfoCmd)
+	}
+	return []payloadRange{singlePayload(load)}
+}
+
+func dyldInfoPayloads(info *types.DyldInfoCmd) []payloadRange {
+	return []payloadRange{
+		{uint64(info.RebaseOff), uint64(info.RebaseSize)},
+		{uint64(info.BindOff), uint64(info.BindSize)},
+		{uint64(info.WeakBindOff), uint64(info.WeakBindSize)},
+		{uint64(info.LazyBindOff), uint64(info.LazyBindSize)},
+		{uint64(info.ExportOff), uint64(info.ExportSize)},
+	}
+}
+
+// singlePayload is cachePayloads for a load command that has at most one payload.
+func singlePayload(load Load) payloadRange {
+	switch l := load.(type) {
+	case *CodeSignature:
+		return payloadRange{uint64(l.Offset), uint64(l.Size)}
+	case *DataInCode:
+		return payloadRange{uint64(l.Offset), uint64(l.Size)}
+	case *DyldExportsTrie:
+		return payloadRange{uint64(l.Offset), uint64(l.Size)}
+	case *FunctionStarts:
+		return payloadRange{uint64(l.Offset), uint64(l.Size)}
+	case *FunctionVariants:
+		return payloadRange{uint64(l.Offset), uint64(l.Size)}
+	case *FunctionVariantFixups:
+		return payloadRange{uint64(l.Offset), uint64(l.Size)}
+	case *LazyLoadDylibInfo:
+		return payloadRange{uint64(l.Offset), uint64(l.Size)}
+	}
+	return payloadRange{}
+}
+
+// readExistingData reads the size bytes that seg declares, or as many of them as
+// exist. Each read is of a few times the data that the one before it found. It
+// starts over because only the start of seg is certain to be a valid address:
+// the rest can be past the end of the cache's mapping but still in its file.
+func (f *File) readExistingData(seg *Segment, size uint64) ([]byte, error) {
+	const firstRead, growth = 64 << 10, 4
+	for next := uint64(firstRead); ; next *= growth {
+		dat := make([]byte, min(next, size))
+		n, err := f.readSegmentData(seg, dat)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		if err != nil || uint64(len(dat)) == size {
+			return dat[:max(n, 0)], nil
+		}
+	}
 }
 
 func (f *File) patchExportFile(segMap exportSegMap, exportData []byte, exportFile *File, dcf *fixupchains.DyldChainedFixups, locals []Symbol, references []*types.SplitInfoEntry, pack bool) ([]byte, error) {
@@ -660,6 +859,10 @@ func (f *File) createContiguousSegmentMap(baseAddress uint64) exportSegMap {
 	var newSegOffset uint64
 	var newSegAddr uint64 = baseAddress
 	for _, seg := range f.Segments() {
+		virtStart, virtEnd := newSegAddr, newSegAddr+pageAlign(seg.Memsz, pgSz)
+		if seg.isUnmapped() {
+			virtStart, virtEnd = seg.Addr, seg.Addr
+		}
 		segMap := segMapInfo{
 			Name: seg.Name,
 			Old: segInfo{
@@ -671,8 +874,8 @@ func (f *File) createContiguousSegmentMap(baseAddress uint64) exportSegMap {
 			New: segInfo{
 				Start:     newSegOffset,
 				End:       newSegOffset + pageAlign(seg.Filesz, pgSz),
-				VirtStart: newSegAddr,
-				VirtEnd:   newSegAddr + pageAlign(seg.Memsz, pgSz),
+				VirtStart: virtStart,
+				VirtEnd:   virtEnd,
 			},
 			OrigMemsz:  seg.Memsz,
 			OrigFilesz: seg.Filesz,
@@ -784,13 +987,18 @@ func (f *File) addCodeSignature(
 	} else if config.RuntimeVersion == 0 {
 		config.RuntimeVersion = f.sdkVersion()
 	}
+	end := linkedit.Offset + linkedit.Filesz // the sum of two valid file offsets fits
+	if end > math.MaxUint32-7 {              // leaves room to align it
+		return nil, fmt.Errorf("segment %s declares data up to %#x, "+
+			"past the largest code signature offset", linkedit.Name, end)
+	}
 	cs := &CodeSignature{
 		CodeSignatureCmd: types.CodeSignatureCmd{
 			LoadCmd: types.LC_CODE_SIGNATURE,
 			Len:     uint32(binary.Size(types.CodeSignatureCmd{})),
 		},
 	}
-	cs.Offset = pointerAlign(uint32(linkedit.Offset + linkedit.Filesz))
+	cs.Offset = pointerAlign(uint32(end))
 	f.AddLoad(cs)
 	return f.CodeSignature(), nil
 }
@@ -812,20 +1020,12 @@ func (f *File) sdkVersion() types.Version {
 func (f *File) writeCodeSignature(
 	cs *CodeSignature, linkedit *Segment, config *codesign.Config,
 ) error {
-	if uint64(cs.Offset) < linkedit.Offset {
-		return fmt.Errorf("code signature offset %#x is before the __LINKEDIT offset %#x",
-			cs.Offset, linkedit.Offset)
+	ledata, used, err := f.linkeditBeforeSignature(cs, linkedit)
+	if err != nil {
+		return err
 	}
 	config.CodeSize = uint64(cs.Offset)
-
-	// Cache the __LINKEDIT data before any existing code signature for saving
-	// later, padded with zeroes up to the start of a new signature.
-	ledata := make([]byte, uint64(cs.Offset)-linkedit.Offset)
-	size := min(uint64(len(ledata)), linkedit.Filesz)
-	if n, err := f.cr.ReadAtAddr(ledata[:size], linkedit.Addr); err != nil {
-		return fmt.Errorf("failed to read __LINKEDIT data: read=%d, %v", n, err)
-	}
-	f.ledata = bytes.NewBuffer(ledata)
+	f.ledata = bytes.NewBuffer(ledata) // for saving later
 
 	// update __LINKEDIT segment sizes
 	newSize := uint64(len(ledata)) + codesign.EstimateCodeSignatureSize(config)
@@ -834,7 +1034,7 @@ func (f *File) writeCodeSignature(
 	// update LC_CODE_SIGNATURE size
 	cs.Size = uint32((linkedit.Offset + linkedit.Filesz) - uint64(cs.Offset))
 
-	data, err := f.signedData(cs.Offset, linkedit.Offset+size)
+	data, err := f.signedData(cs.Offset, used)
 	if err != nil {
 		return err
 	}
@@ -858,12 +1058,52 @@ func (f *File) writeCodeSignature(
 	return nil
 }
 
+// linkeditBeforeSignature returns the __LINKEDIT data before any existing code
+// signature, padded with zeroes up to the start of a new one, and the file offset
+// at which that data ends without the padding.
+func (f *File) linkeditBeforeSignature(
+	cs *CodeSignature, linkedit *Segment,
+) (ledata []byte, end uint64, err error) {
+	if uint64(cs.Offset) < linkedit.Offset {
+		return nil, 0, fmt.Errorf("code signature offset %#x is before the __LINKEDIT offset %#x",
+			cs.Offset, linkedit.Offset)
+	}
+	room := uint64(cs.Offset) - linkedit.Offset
+	size := min(room, linkedit.Filesz)
+	end = linkedit.Offset + size
+	if err := f.checkSignedData(end, uint64(cs.Offset)); err != nil {
+		return nil, 0, fmt.Errorf("file ends before the code signature at offset %#x, "+
+			"after the %#x bytes of segment %s: %w",
+			cs.Offset, linkedit.Filesz, linkedit.Name, err)
+	}
+	ledata = make([]byte, room)
+	if _, err := f.readSegmentData(linkedit, ledata[:size]); err != nil {
+		return nil, 0, err
+	}
+	return ledata, end, nil
+}
+
+// checkSignedData makes sure that the file has the data before a signature at
+// offset, so that a wrong offset or size fails before memory is allocated for
+// it. The segments' data ends at end. Only alignment padding can be missing.
+func (f *File) checkSignedData(end, offset uint64) error {
+	const signatureAlign = 16
+	if offset-end >= signatureAlign {
+		end = offset
+	}
+	if end == 0 {
+		return nil
+	}
+	_, err := f.readPayload(end-1, 1)
+	return err
+}
+
 // signedData returns the size bytes that the signature covers: the first used
 // bytes of the file, zero padding, and in place of the old header the modified
 // one with its load commands.
 func (f *File) signedData(size uint32, used uint64) ([]byte, error) {
 	data := make([]byte, size)
-	if _, err := f.ReadAt(data[:used], 0); err != nil {
+	if n, err := f.ReadAt(data[:used], 0); fullRead(n, int(used), err) != nil {
 		return nil, fmt.Errorf("failed to read codesign data: %v", err)
 	}
 	var buf bytes.Buffer
@@ -911,19 +1151,116 @@ func (f *File) segmentsInFileOrder() Segments {
 	return segs
 }
 
+// isCacheLinkedit reports whether seg is the __LINKEDIT of a cache image. Its
+// data may run past the end of the cache file (see fitCacheLinkedit).
+func (f *File) isCacheLinkedit(seg *Segment) bool {
+	return f.Flags.DylibInCache() && seg.Name == "__LINKEDIT"
+}
+
+// checkExportSegments makes sure that the data of the segments exists before
+// their declared sizes are used to allocate memory.
+func (f *File) checkExportSegments(segMap exportSegMap) error {
+	for _, smi := range segMap {
+		seg := f.Segment(smi.Name)
+		if seg == nil {
+			continue
+		}
+		var err error
+		if f.isCacheLinkedit(seg) {
+			err = checkCacheLinkedit(seg, uint64(len(smi.data)))
+		} else {
+			err = f.checkSegmentData(seg, smi.OrigFilesz)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkCacheLinkedit makes sure that the size bytes of data that exist of a cache
+// __LINKEDIT are enough. The load commands address link-edit data with 32-bit file
+// offsets, so a longer one is malformed and not just cut off by its cache.
+func checkCacheLinkedit(seg *Segment, size uint64) error {
+	if size == seg.Filesz || size > 0 && seg.Filesz <= math.MaxUint32 {
+		return nil
+	}
+	return fmt.Errorf("segment %s declares %#x bytes of data: only %#x exist",
+		seg.Name, seg.Filesz, size)
+}
+
+// checkAuthGOT makes sure that the slots of __auth_got exist in the segment that
+// contains the section. Its address alone does not show that: another segment can
+// have data there.
+func (f *File) checkAuthGOT(got *types.Section) error {
+	if got.Size == 0 {
+		return nil
+	}
+	var err error
+	if seg := f.segmentWithSection(got); seg == nil {
+		err = errors.New("no segment contains the section")
+	} else if start, end := got.Addr-seg.Addr, min(seg.Memsz, seg.Filesz); got.Addr < seg.Addr ||
+		start >= end || got.Size > end-start {
+		err = fmt.Errorf("they start at address %#x, but segment %s has %#x bytes at %#x",
+			got.Addr, seg.Name, end, seg.Addr)
+	} else {
+		_, err = f.readAddrRange(got.Addr, got.Size)
+	}
+	if err != nil {
+		return fmt.Errorf("section %s.%s declares %#x bytes of data: %w",
+			got.Seg, got.Name, got.Size, err)
+	}
+	return nil
+}
+
+// checkSegmentData makes sure that the size bytes of data that seg declares
+// exist, so that a wrong size fails before memory is allocated for it.
+func (f *File) checkSegmentData(seg *Segment, size uint64) error {
+	if size == 0 {
+		return nil
+	}
+	var err error
+	switch {
+	case size > math.MaxInt:
+		err = fmt.Errorf("larger than the limit of %#x", uint64(math.MaxInt))
+	case seg.isUnmapped():
+		_, err = f.readPayload(seg.Offset+size-1, 1)
+	default:
+		if err = checkAddrRange(seg.Addr, size); err == nil {
+			err = f.probeSegment(seg, size-1)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("segment %s declares %#x bytes of data: %w", seg.Name, size, err)
+	}
+	return nil
+}
+
 // readSegmentData fills dat from the start of seg. A segment is read by
 // address so that cache images resolve to the right sub-cache; an unmapped one
 // (e.g. a Go binary's __DWARF) has no address and is read by file offset.
 func (f *File) readSegmentData(seg *Segment, dat []byte) (n int, err error) {
-	if seg.Memsz == 0 {
+	if seg.isUnmapped() {
 		n, err = f.cr.ReadAt(dat, int64(seg.Offset))
 	} else {
 		n, err = f.cr.ReadAtAddr(dat, seg.Addr)
 	}
-	if err != nil {
+	if err = fullRead(n, len(dat), err); err != nil {
 		err = fmt.Errorf("failed to read segment %s data: %w", seg.Name, err)
 	}
 	return n, err
+}
+
+// fullRead returns the error of a ReadAt that read n of size bytes. An
+// io.ReaderAt may return io.EOF with a read that ends at the end of its data.
+func fullRead(n, size int, err error) error {
+	if n == size && err == io.EOF {
+		return nil
+	}
+	if n < size && err == nil {
+		return io.EOF
+	}
+	return err
 }
 
 // maxSegmentFileGap bounds the zero padding SaveBuffer writes before a
@@ -953,36 +1290,51 @@ func (f *File) SaveBuffer(buf *bytes.Buffer) error {
 		if seg.Filesz == 0 {
 			continue
 		}
-		if n := uint64(buf.Len()); n < seg.Offset {
-			if seg.Offset-n > maxSegmentFileGap {
-				return fmt.Errorf("segment %s starts %#x bytes after the previous one (limit %#x)",
-					seg.Name, seg.Offset-n, uint64(maxSegmentFileGap))
-			}
-			buf.Write(make([]byte, seg.Offset-n))
+		if err := f.saveSegment(buf, seg, endOfLoadsOffset); err != nil {
+			return err
 		}
-		var dat []byte
-		signedLinkedit := seg.Name == "__LINKEDIT" && f.ledata != nil && f.ledata.Len() > 0 &&
-			f.CodeSignature() != nil
-		if signedLinkedit {
-			dat = f.ledata.Bytes()
-		} else {
-			dat = make([]byte, seg.Filesz)
-			if _, err := f.readSegmentData(seg, dat); err != nil {
-				return err
-			}
-		}
-		if seg.Name == "__TEXT" {
-			if uint64(len(dat)) < endOfLoadsOffset {
-				return fmt.Errorf("load commands end at %#x, past the end of __TEXT (%#x bytes)",
-					endOfLoadsOffset, len(dat))
-			}
-			// The header and load commands written above replace its start.
-			dat = dat[endOfLoadsOffset:]
-		}
-		buf.Write(dat)
 	}
 
 	return nil
+}
+
+// saveSegment writes the data of seg at its file offset. The header and load
+// commands, which end at endOfLoads, are written already.
+func (f *File) saveSegment(buf *bytes.Buffer, seg *Segment, endOfLoads uint64) error {
+	if n := uint64(buf.Len()); n < seg.Offset && seg.Offset-n > maxSegmentFileGap {
+		return fmt.Errorf("segment %s starts %#x bytes after the previous one (limit %#x)",
+			seg.Name, seg.Offset-n, uint64(maxSegmentFileGap))
+	}
+	padBuffer(buf, seg.Offset)
+	dat, err := f.savedSegmentData(seg)
+	if err != nil {
+		return err
+	}
+	if seg.Name == "__TEXT" {
+		if uint64(len(dat)) < endOfLoads {
+			return fmt.Errorf("load commands end at %#x, past the end of __TEXT (%#x bytes)",
+				endOfLoads, len(dat))
+		}
+		// The header and load commands written above replace its start.
+		dat = dat[endOfLoads:]
+	}
+	buf.Write(dat)
+	return nil
+}
+
+// savedSegmentData returns the data of seg, which for __LINKEDIT is the data
+// that CodeSign rebuilt, if any.
+func (f *File) savedSegmentData(seg *Segment) ([]byte, error) {
+	if seg.Name == "__LINKEDIT" && f.ledata != nil && f.ledata.Len() > 0 &&
+		f.CodeSignature() != nil {
+		return f.ledata.Bytes(), nil
+	}
+	if err := f.checkSegmentData(seg, seg.Filesz); err != nil {
+		return nil, err
+	}
+	dat := make([]byte, seg.Filesz)
+	_, err := f.readSegmentData(seg, dat)
+	return dat, err
 }
 
 func (f *File) optimizeLoadCommands(segMap exportSegMap, inCache bool) ([]Load, error) {
@@ -1396,37 +1748,61 @@ func (f *File) keptAuthStubs() *types.Section {
 	return stubs
 }
 
-func (f *File) resizeAuthStubs(segMap exportSegMap) {
+// authStubsSize returns the size of one auth stub for each slot of got, once it is
+// sure that the slots exist.
+func (f *File) authStubsSize(got *types.Section) (uint64, error) {
+	if err := f.checkAuthGOT(got); err != nil {
+		return 0, err
+	}
+	slots := got.Size / f.pointerSize()
+	if slots > math.MaxInt/authStubSize {
+		return 0, fmt.Errorf("auth stubs for %#x __auth_got slots are too large", slots)
+	}
+	return slots * authStubSize, nil
+}
+
+// resizeAuthStubs makes room in __TEXT_EXEC for the auth stubs that the export
+// generates.
+func (f *File) resizeAuthStubs(segMap exportSegMap) error {
 	if f.keptAuthStubs() != nil {
-		return
+		return nil
 	}
 	authGOTSection := f.Section("__DATA_CONST", "__auth_got")
 	if authGOTSection == nil {
-		return
+		return nil
 	}
 
 	authStubsSection := f.Section("__TEXT_EXEC", "__auth_stubs")
 	if authStubsSection == nil {
 		// Usually, the auth stubs section exists with a size of zero.
-		return
+		return nil
 	}
 
 	// We resize the section to fit all auth stubs in it.
-	authStubsSize := (authGOTSection.Size / f.pointerSize()) * authStubSize
+	authStubsSize, err := f.authStubsSize(authGOTSection)
+	if err != nil {
+		return err
+	}
 	authStubsSection.Size = authStubsSize
 
 	textExecSegmentInfoIndex := slices.IndexFunc(segMap, func(info segMapInfo) bool { return info.Name == "__TEXT_EXEC" })
 	if textExecSegmentInfoIndex < 0 {
-		return
+		return nil
 	}
 	textExecSegmentInfo := segMap[textExecSegmentInfoIndex]
 
+	largest := math.MaxInt - f.pageSize() // leaves room to align the sum
+	if authStubsSize > largest || textExecSegmentInfo.OrigFilesz > largest-authStubsSize {
+		return fmt.Errorf("segment %s cannot grow from %#x bytes by %#x bytes of auth stubs",
+			textExecSegmentInfo.Name, textExecSegmentInfo.OrigFilesz, authStubsSize)
+	}
 	requiredFileSize := textExecSegmentInfo.OrigFilesz + authStubsSize
 	requiredMemSize := max(textExecSegmentInfo.OrigMemsz, requiredFileSize)
 	textExecSegmentInfo.New.End = textExecSegmentInfo.New.Start + pageAlign(requiredFileSize, f.pageSize())
 	textExecSegmentInfo.New.VirtEnd = textExecSegmentInfo.New.VirtStart + pageAlign(requiredMemSize, f.pageSize())
 	segMap[textExecSegmentInfoIndex] = textExecSegmentInfo
 	segMap.RefreshLayout()
+	return nil
 }
 
 func (f *File) writeAuthStubs(exportData []byte) error {
@@ -3185,8 +3561,8 @@ func (f *File) createExportsTree(offset uint32) ([]byte, Load, []trie.TrieExport
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to get LC_DYLD_EXPORTS_TRIE exports: %v", err)
 		}
-		dat := make([]byte, dexpTrie.Size)
-		if _, err = f.cr.ReadAt(dat, int64(dexpTrie.Offset)); err != nil {
+		dat, err := f.readPayload(uint64(dexpTrie.Offset), uint64(dexpTrie.Size))
+		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to read LC_DYLD_EXPORTS_TRIE data: %v", err)
 		}
 
@@ -3200,8 +3576,8 @@ func (f *File) createExportsTree(offset uint32) ([]byte, Load, []trie.TrieExport
 // optimize LC_DATA_IN_CODE
 func (f *File) createDataInCode(offset uint32) ([]byte, Load, error) {
 	if dataNCode := f.DataInCode(); dataNCode != nil {
-		dat := make([]byte, dataNCode.Size)
-		if _, err := f.cr.ReadAt(dat, int64(dataNCode.Offset)); err != nil {
+		dat, err := f.readPayload(uint64(dataNCode.Offset), uint64(dataNCode.Size))
+		if err != nil {
 			return nil, nil, fmt.Errorf("failed to read LC_DATA_IN_CODE data: %v", err)
 		}
 
@@ -3473,8 +3849,9 @@ func (f *File) createFunctionStarts(offset uint32, starts []uint64) ([]byte, Loa
 		if starts != nil {
 			dat = encodeFunctionStarts(f.GetBaseAddress(), starts)
 		} else {
-			dat = make([]byte, fstarts.Size)
-			if _, err := f.cr.ReadAt(dat, int64(fstarts.Offset)); err != nil {
+			var err error
+			dat, err = f.readPayload(uint64(fstarts.Offset), uint64(fstarts.Size))
+			if err != nil {
 				return nil, nil, fmt.Errorf("failed to read LC_FUNCTION_STARTS data: %v", err)
 			}
 		}
@@ -3496,8 +3873,8 @@ func (f *File) remappedFunctionStarts(segMap exportSegMap) ([]uint64, error) {
 	if fstarts == nil {
 		return nil, nil
 	}
-	dat := make([]byte, fstarts.Size)
-	if _, err := f.cr.ReadAt(dat, int64(fstarts.Offset)); err != nil {
+	dat, err := f.readPayload(uint64(fstarts.Offset), uint64(fstarts.Size))
+	if err != nil {
 		return nil, fmt.Errorf("failed to read LC_FUNCTION_STARTS data: %v", err)
 	}
 	r := bytes.NewReader(dat)
@@ -3544,8 +3921,8 @@ func padLinkeditBlob(data []byte) []byte {
 // optimize LC_FUNCTION_VARIANTS
 func (f *File) createFunctionVariants(offset uint32) ([]byte, Load, error) {
 	if fvars := f.FunctionVariants(); fvars != nil {
-		dat := make([]byte, fvars.Size)
-		if _, err := f.cr.ReadAt(dat, int64(fvars.Offset)); err != nil {
+		dat, err := f.readPayload(uint64(fvars.Offset), uint64(fvars.Size))
+		if err != nil {
 			return nil, nil, fmt.Errorf("failed to read LC_FUNCTION_VARIANTS data: %v", err)
 		}
 
@@ -3559,8 +3936,8 @@ func (f *File) createFunctionVariants(offset uint32) ([]byte, Load, error) {
 // optimize LC_FUNCTION_VARIANT_FIXUPS
 func (f *File) createFunctionVariantFixups(offset uint32) ([]byte, Load, error) {
 	if fvfix := f.FunctionVariantFixups(); fvfix != nil {
-		dat := make([]byte, fvfix.Size)
-		if _, err := f.cr.ReadAt(dat, int64(fvfix.Offset)); err != nil {
+		dat, err := f.readPayload(uint64(fvfix.Offset), uint64(fvfix.Size))
+		if err != nil {
 			return nil, nil, fmt.Errorf("failed to read LC_FUNCTION_VARIANT_FIXUPS data: %v", err)
 		}
 
@@ -3573,106 +3950,49 @@ func (f *File) createFunctionVariantFixups(offset uint32) ([]byte, Load, error) 
 
 // optimize LC_DYLD_INFO|LC_DYLD_INFO_ONLY
 func (f *File) createDyldInfo(offset uint32) ([]byte, Load, error) {
-	buf := make([]byte, 0)
+	var load Load
+	var info *DyldInfo
 	if dinfo := f.DyldInfo(); dinfo != nil {
-		if dinfo.RebaseSize > 0 {
-			dat := make([]byte, dinfo.RebaseSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.RebaseOff)); err != nil {
-				return nil, nil, fmt.Errorf("failed to read %s rebase data: %v", dinfo.LoadCmd, err)
-			}
-			buf = append(buf, dat...)
-			dinfo.RebaseOff = offset
-			offset += uint32(len(dat))
-		}
-		if dinfo.BindSize > 0 {
-			dat := make([]byte, dinfo.BindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.BindOff)); err != nil {
-				return nil, nil, fmt.Errorf("failed to read %s bind data: %v", dinfo.LoadCmd, err)
-			}
-			buf = append(buf, dat...)
-			dinfo.BindOff = offset
-			offset += uint32(len(dat))
-		}
-		if dinfo.WeakBindSize > 0 {
-			dat := make([]byte, dinfo.WeakBindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.WeakBindOff)); err != nil {
-				return nil, nil, fmt.Errorf("failed to read %s weak bind data: %v", dinfo.LoadCmd, err)
-			}
-			buf = append(buf, dat...)
-			dinfo.WeakBindOff = offset
-			offset += uint32(len(dat))
-		}
-		if dinfo.LazyBindSize > 0 {
-			dat := make([]byte, dinfo.LazyBindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.LazyBindOff)); err != nil {
-				return nil, nil, fmt.Errorf("failed to read %s lazy bind data: %v", dinfo.LoadCmd, err)
-			}
-			buf = append(buf, dat...)
-			dinfo.LazyBindOff = offset
-			offset += uint32(len(dat))
-		}
-		if dinfo.ExportSize > 0 {
-			dat := make([]byte, dinfo.ExportSize)
-			if _, err := f.cr.ReadAt(dat, int64(dinfo.ExportOff)); err != nil {
-				return nil, nil, fmt.Errorf("failed to read %s export data: %v", dinfo.LoadCmd, err)
-			}
-			buf = append(buf, dat...)
-			dinfo.ExportOff = offset
-			offset += uint32(len(dat))
-		}
-
-		return buf, dinfo, nil
-	} else if dionly := f.DyldInfoOnly(); dionly != nil {
-		if dionly.RebaseSize > 0 {
-			dat := make([]byte, dionly.RebaseSize)
-			if _, err := f.cr.ReadAt(dat, int64(dionly.RebaseOff)); err != nil {
-				return nil, nil, fmt.Errorf("failed to read %s rebase data: %v", dionly.LoadCmd, err)
-			}
-			buf = append(buf, dat...)
-			dionly.RebaseOff = offset
-			offset += uint32(len(dat))
-		}
-		if dionly.BindSize > 0 {
-			dat := make([]byte, dionly.BindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dionly.BindOff)); err != nil {
-				return nil, nil, fmt.Errorf("failed to read %s bind data: %v", dionly.LoadCmd, err)
-			}
-			buf = append(buf, dat...)
-			dionly.BindOff = offset
-			offset += uint32(len(dat))
-		}
-		if dionly.WeakBindSize > 0 {
-			dat := make([]byte, dionly.WeakBindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dionly.WeakBindOff)); err != nil {
-				return nil, nil, fmt.Errorf("failed to read %s weak bind data: %v", dionly.LoadCmd, err)
-			}
-			buf = append(buf, dat...)
-			dionly.WeakBindOff = offset
-			offset += uint32(len(dat))
-		}
-		if dionly.LazyBindSize > 0 {
-			dat := make([]byte, dionly.LazyBindSize)
-			if _, err := f.cr.ReadAt(dat, int64(dionly.LazyBindOff)); err != nil {
-				return nil, nil, fmt.Errorf("failed to read %s lazy bind data: %v", dionly.LoadCmd, err)
-			}
-			buf = append(buf, dat...)
-			dionly.LazyBindOff = offset
-			offset += uint32(len(dat))
-		}
-		if dionly.ExportSize > 0 {
-			dat := make([]byte, dionly.ExportSize)
-			if _, err := f.cr.ReadAt(dat, int64(dionly.ExportOff)); err != nil {
-				return nil, nil, fmt.Errorf("failed to read %s export data: %v", dionly.LoadCmd, err)
-			}
-			buf = append(buf, dat...)
-			dionly.ExportOff = offset
-			offset += uint32(len(dat))
-		}
-
-		return buf, dionly, nil
+		load, info = dinfo, dinfo
+	} else if only := f.DyldInfoOnly(); only != nil {
+		load, info = only, &only.DyldInfo
 	} else {
 		return nil, nil, nil
 	}
+	dat, err := f.moveDyldInfo(info, offset)
+	if err != nil {
+		return nil, nil, err
+	}
+	return dat, load, nil
+}
+
+// moveDyldInfo returns the opcode lists of info back to back and changes their
+// offsets to follow each other from offset.
+func (f *File) moveDyldInfo(info *DyldInfo, offset uint32) ([]byte, error) {
+	buf := make([]byte, 0)
+	for _, list := range []struct {
+		name string
+		off  *uint32
+		size uint32
+	}{
+		{"rebase", &info.RebaseOff, info.RebaseSize},
+		{"bind", &info.BindOff, info.BindSize},
+		{"weak bind", &info.WeakBindOff, info.WeakBindSize},
+		{"lazy bind", &info.LazyBindOff, info.LazyBindSize},
+		{"export", &info.ExportOff, info.ExportSize},
+	} {
+		if list.size == 0 {
+			continue
+		}
+		dat, err := f.readPayload(uint64(*list.off), uint64(list.size))
+		if err != nil {
+			return nil, fmt.Errorf("failed to read %s %s data: %v", info.LoadCmd, list.name, err)
+		}
+		buf = append(buf, dat...)
+		*list.off = offset
+		offset += list.size
+	}
+	return buf, nil
 }
 
 func (f *File) createSymtab(offset uint32, segMap exportSegMap, locals []Symbol, exports []trie.TrieExport) (uint32, uint32, uint32, []byte, []byte, error) {
