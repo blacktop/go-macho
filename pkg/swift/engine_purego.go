@@ -7,7 +7,7 @@ import (
 
 type pureGoEngine struct{}
 
-func newPureGoEngine() engine {
+func newPureGoEngine() Engine {
 	return pureGoEngine{}
 }
 

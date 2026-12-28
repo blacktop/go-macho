@@ -28,25 +28,27 @@ func IsMangled(name string) bool {
 
 // Demangle returns the fully formatted Swift symbol text.
 func Demangle(input string) (string, error) {
-	return defaultEngine.Demangle(input)
+	return dispatch(symbolRegistration(), defaultEngine, Engine.Demangle, input)
 }
 
-// DemangleSimple returns a simplified Swift symbol name matching swift-demangle -simplified when available.
+// DemangleSimple returns a simplified Swift symbol name matching
+// swift-demangle -simplified when available.
 func DemangleSimple(input string) (string, error) {
-	return defaultEngine.DemangleSimple(input)
+	return dispatch(symbolRegistration(), defaultEngine, Engine.DemangleSimple, input)
 }
 
 // DemangleType returns the demangled Swift type name from a mangled type string.
 // This is specifically for type manglings found in metadata, as opposed to full symbol manglings.
-// For example: "Si" -> "Swift.Int", "Sg" -> "Swift.Optional", etc.
+// For example, a full demangler turns "Si" into "Swift.Int" and "Sg" into
+// "Swift.Optional"; the pure-Go engine does not demangle yet and returns its input.
 //
-// NOTE: This function ALWAYS uses the pure-Go demangling engine, even on darwin.
 // Apple's libswiftDemangle.dylib doesn't support metadata-specific encodings
-// (e.g., I* function type signatures found in __swift5_capture sections).
-// The CGO engine is only suitable for full symbol demangling, not type strings.
+// (e.g., I* function type signatures found in __swift5_capture sections), so it
+// is never used here. An engine registered with RegisterEngine is tried first,
+// and the pure-Go engine is used otherwise. See RegisterEngine for the
+// precedence, including the environment override.
 func DemangleType(input string) (string, error) {
-	// Always use pure-Go engine for type demangling
-	return newPureGoEngine().DemangleType(input)
+	return dispatch(typeRegistration(), newPureGoEngine(), Engine.DemangleType, input)
 }
 
 // DemangleBlob replaces every mangled token in blob with its demangled equivalent.
@@ -56,7 +58,7 @@ func DemangleBlob(blob string) string {
 			log.Printf("DemangleBlob token: %s", token)
 		}
 		out, err := Demangle(token)
-		if err != nil {
+		if err != nil || out == "" {
 			return token
 		}
 		return out
@@ -67,7 +69,7 @@ func DemangleBlob(blob string) string {
 func DemangleSimpleBlob(blob string) string {
 	return blobTokenPattern.ReplaceAllStringFunc(blob, func(token string) string {
 		out, err := DemangleSimple(token)
-		if err != nil {
+		if err != nil || out == "" {
 			return token
 		}
 		return out

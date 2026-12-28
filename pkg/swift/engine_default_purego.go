@@ -2,6 +2,6 @@
 
 package swift
 
-func newEngine() (engine, string) {
+func newEngine() (Engine, string) {
 	return newPureGoEngine(), engineModePureGo
 }

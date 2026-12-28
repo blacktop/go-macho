@@ -64,14 +64,14 @@ var loadSwiftDemangle = sync.OnceValue(func() swiftDemangleLibrary {
 
 type darwinEngine struct{}
 
-func newEngine() (engine, string) {
+func newEngine() (Engine, string) {
 	if forceEngine == engineModePureGo {
 		return newPureGoEngine(), engineModePureGo
 	}
 	return newDarwinEngine(), engineModeDarwin
 }
 
-func newDarwinEngine() engine {
+func newDarwinEngine() Engine {
 	return &darwinEngine{}
 }
 
@@ -86,11 +86,11 @@ func (e *darwinEngine) DemangleSimple(input string) (string, error) {
 }
 
 func (e *darwinEngine) DemangleType(input string) (string, error) {
-	// NOTE: This method is NOT used by the public DemangleType() API,
-	// which always uses the pure-Go engine instead. Apple's libswiftDemangle.dylib
+	// NOTE: This method is NOT used by the public DemangleType() API, which never
+	// uses this engine. Apple's libswiftDemangle.dylib
 	// doesn't support metadata-specific encodings (e.g., I* function type signatures
 	// found in __swift5_capture sections). This method is only here to satisfy the
-	// engine interface and may work for simple type codes like "Si" or "SS".
+	// Engine interface and may work for simple type codes like "Si" or "SS".
 	//
 	// Type demangling uses the same getDemangledName function
 	// The Swift runtime handles both symbols and types through the same entry point
