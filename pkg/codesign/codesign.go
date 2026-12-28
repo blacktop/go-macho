@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"strconv"
 	"strings"
@@ -345,8 +346,9 @@ func readVersionedHeader(r *bytes.Reader, cd *types.CodeDirectory) error {
 	return nil
 }
 
-// checkHashSlots checks that cd's hash size matches its hash type and that its
-// special and code slots lie inside the directory.
+// checkHashSlots checks that cd's hash size matches its hash type, that its
+// special and code slots lie inside the directory and that the file offsets of
+// the code slots' pages fit in 64 bits.
 func checkHashSlots(cd *types.CodeDirectory) error {
 	if want := hashSize(cd); cd.Header.HashSize == 0 || cd.Header.HashSize != want {
 		return fmt.Errorf("invalid CodeDirectory hash size %d for hash type %s",
@@ -361,6 +363,12 @@ func checkHashSlots(cd *types.CodeDirectory) error {
 	if end := start + uint64(cd.Header.NCodeSlots)*size; end > uint64(cd.BlobHeader.Length) {
 		return fmt.Errorf("CodeDirectory has %d code slots ending at %d but length %d",
 			cd.Header.NCodeSlots, end, cd.BlobHeader.Length)
+	}
+	// Slot 0 is at offset 0 whatever the page size.
+	last := uint64(max(cd.Header.NCodeSlots, 1)) - 1
+	if last > math.MaxUint64>>cd.Header.PageSize {
+		return fmt.Errorf("file offset of CodeDirectory code slot %d with page size 2^%d "+
+			"does not fit in 64 bits", last, cd.Header.PageSize)
 	}
 	return nil
 }
@@ -427,7 +435,8 @@ func readCString(r *bytes.Reader, offset int64) (string, error) {
 	return strings.Trim(s, "\x00"), nil
 }
 
-// readPreEncryptSlots reads the pre-encryption hashes of the CodeDirectory at base.
+// readPreEncryptSlots reads the pre-encryption hashes of the CodeDirectory at
+// base, one for each code slot. checkHashSlots must have accepted cd.
 func readPreEncryptSlots(r *bytes.Reader, cd *types.CodeDirectory, base int64) error {
 	if cd.Header.Version >= types.SUPPORTS_RUNTIME {
 		cd.RuntimeVersion = cd.Header.Runtime.String()
@@ -437,13 +446,14 @@ func readPreEncryptSlots(r *bytes.Reader, cd *types.CodeDirectory, base int64) e
 	}
 	start := base + int64(cd.Header.PreEncryptOffset)
 	r.Seek(start, io.SeekStart)
-	for i := uint8(0); i < uint8(cd.Header.NCodeSlots); i++ {
-		slot := make([]byte, cd.Header.HashSize)
-		if _, err := io.ReadFull(r, slot); err != nil {
-			return fmt.Errorf("failed to read SUPPORTS_RUNTIME PreEncrypt hash slot #%d @ %#x: %v",
-				i, start+int64(i)*int64(cd.Header.HashSize), err)
-		}
-		cd.PreEncryptSlots = append(cd.PreEncryptSlots, slot)
+	count, size := cd.Header.NCodeSlots, uint32(cd.Header.HashSize)
+	hashes, err := readHashes(r, count, size)
+	if err != nil {
+		return fmt.Errorf("failed to read the %d SUPPORTS_RUNTIME PreEncrypt hash slots @ %#x: %v",
+			count, start, err)
+	}
+	for i := uint32(0); i < count; i++ {
+		cd.PreEncryptSlots = append(cd.PreEncryptSlots, hashAt(hashes, i, size))
 	}
 	return nil
 }
@@ -494,14 +504,21 @@ func readHashSlots(r *bytes.Reader, cd *types.CodeDirectory, offset uint32) erro
 		})
 	}
 
-	pageSize := uint32(1 << cd.Header.PageSize)
+	pageSize := uint64(1) << cd.Header.PageSize
 	if count := cd.Header.NCodeSlots; count > 0 {
 		cd.CodeSlots = make([]types.CodeSlot, 0, count)
 	}
 	var desc []byte
 	for i := uint32(0); i < cd.Header.NCodeSlots; i++ {
-		slot := types.CodeSlot{Index: i, Page: i * pageSize, Hash: hashAt(code, i, hashSize)}
-		desc = appendCodeSlotDesc(desc[:0], cd, &slot)
+		page := uint64(i) * pageSize
+		slot := types.CodeSlot{
+			Index: i,
+			// Page has 32 bits, so the pages past 4 GiB have its largest value. Desc
+			// has the offset of those too.
+			Page: uint32(min(page, math.MaxUint32)),
+			Hash: hashAt(code, i, hashSize),
+		}
+		desc = appendCodeSlotDesc(desc[:0], cd, &slot, page)
 		slot.Desc = string(desc)
 		cd.CodeSlots = append(cd.CodeSlots, slot)
 	}
@@ -523,15 +540,18 @@ func hashAt(hashes []byte, index, size uint32) []byte {
 	return hashes[start:end:end]
 }
 
-// appendCodeSlotDesc appends "Slot   %d (File page @0x%04X):\t%x". It does not
-// use fmt because a large binary has tens of thousands of code slots.
-func appendCodeSlotDesc(buf []byte, cd *types.CodeDirectory, slot *types.CodeSlot) []byte {
+// appendCodeSlotDesc appends "Slot   %d (File page @0x%04X):\t%x" for the slot
+// of the page at the file offset page. It does not use fmt because a large
+// binary has tens of thousands of code slots.
+func appendCodeSlotDesc(
+	buf []byte, cd *types.CodeDirectory, slot *types.CodeSlot, page uint64,
+) []byte {
 	buf = append(buf, "Slot   "...)
 	buf = strconv.AppendUint(buf, uint64(slot.Index), 10)
 	buf = append(buf, " (File page @0x"...)
 	const minPageDigits = 4
-	for digits := max((bits.Len32(slot.Page)+3)/4, minPageDigits); digits > 0; digits-- {
-		buf = append(buf, "0123456789ABCDEF"[slot.Page>>(4*(digits-1))&0xf])
+	for digits := max((bits.Len64(page)+3)/4, minPageDigits); digits > 0; digits-- {
+		buf = append(buf, "0123456789ABCDEF"[page>>(4*(digits-1))&0xf])
 	}
 	buf = append(buf, "):\t"...)
 	if cd.Header.HashType == types.HASHTYPE_SHA256 &&

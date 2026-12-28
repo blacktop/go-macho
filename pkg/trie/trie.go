@@ -40,6 +40,8 @@ func (e TrieExport) String() string {
 	return fmt.Sprintf("%#09x:\t(%s)\t%s", e.Address, e.Type(), e.Name)
 }
 
+// ReadUleb128 reads an unsigned LEB128 value. It is an error if the value does
+// not fit in 64 bits; padding with zero bits is not.
 func ReadUleb128(r *bytes.Reader) (uint64, error) {
 	var result uint64
 	var shift uint64
@@ -53,7 +55,11 @@ func ReadUleb128(r *bytes.Reader) (uint64, error) {
 			return 0, fmt.Errorf("could not parse ULEB128 value: %v", err)
 		}
 
-		result |= uint64((uint(b) & 0x7f) << shift)
+		group := uint64(b & 0x7f)
+		if group<<shift>>shift != group {
+			return 0, fmt.Errorf("ULEB128 value overflows 64 bits")
+		}
+		result |= group << shift
 
 		// If high order bit is 1.
 		if (b & 0x80) == 0 {
@@ -294,7 +300,7 @@ type trieFrame struct {
 
 // enter records the node at offset, named by p.name, and pushes its edges.
 func (p *trieParser) enter(offset uint64) error {
-	terminalSize, err := readTerminalSize(p.r, offset)
+	terminal, children, err := readTerminalBounds(p.r, offset)
 	if err != nil {
 		return err
 	}
@@ -304,21 +310,20 @@ func (p *trieParser) enter(offset uint64) error {
 	}
 	*word |= bit
 
-	if terminalSize != 0 {
+	if children != terminal {
 		p.output = append(p.output, Node{
-			Offset: uint64(p.r.Size()) - uint64(p.r.Len()),
+			Offset: terminal,
 			Data:   append([]byte{}, p.name...),
 		})
 	}
 
-	children := int64(offset + terminalSize + 1)
-	p.r.Seek(children, io.SeekStart)
+	p.r.Seek(int64(children), io.SeekStart)
 	count, err := p.r.ReadByte()
 	if err != nil {
 		return fmt.Errorf("could not read child count of trie node at offset %#x: %v", offset, err)
 	}
 	p.stack = append(p.stack, trieFrame{
-		next: children + 1, children: count, nameLen: len(p.name),
+		next: int64(children) + 1, children: count, nameLen: len(p.name),
 	})
 	return nil
 }
@@ -347,24 +352,26 @@ func (p *trieParser) nextEdge(frame *trieFrame) (uint64, error) {
 	return child, nil
 }
 
-// readTerminalSize reads the terminal size of the node at offset, leaving r at
-// the node's terminal payload.
-func readTerminalSize(r *bytes.Reader, offset uint64) (uint64, error) {
+// readTerminalBounds reads the terminal size of the node at offset, leaving r at
+// the node's terminal payload. It returns where that payload starts, and where
+// it ends and the child count follows: the same place if there is no payload.
+func readTerminalBounds(r *bytes.Reader, offset uint64) (start, end uint64, err error) {
 	size := uint64(r.Size())
 	if offset >= size {
-		return 0, fmt.Errorf("trie node offset %#x is outside the %#x-byte trie", offset, size)
+		return 0, 0, fmt.Errorf("trie node offset %#x is outside the %#x-byte trie", offset, size)
 	}
 	r.Seek(int64(offset), io.SeekStart)
 	terminalSize, err := ReadUleb128(r)
 	if err != nil {
-		return 0, fmt.Errorf("could not parse ULEB128 terminalSize value: %v", err)
+		return 0, 0, fmt.Errorf("could not parse ULEB128 terminalSize value: %v", err)
 	}
-	if terminalSize >= size-offset {
-		return 0, fmt.Errorf(
+	if terminalSize > uint64(r.Len()) {
+		return 0, 0, fmt.Errorf(
 			"terminal size %#x of trie node at offset %#x exceeds the %#x-byte trie",
 			terminalSize, offset, size)
 	}
-	return terminalSize, nil
+	start = size - uint64(r.Len())
+	return start, start + terminalSize, nil
 }
 
 // WalkTrie finds symbol in the trie in r, leaving r at its export payload and
@@ -380,16 +387,15 @@ func WalkTrie(r *bytes.Reader, symbol string) (uint64, error) {
 		}
 		visited[offset] = struct{}{}
 
-		terminalSize, err := readTerminalSize(r, offset)
+		terminal, children, err := readTerminalBounds(r, offset)
 		if err != nil {
 			return 0, err
 		}
-		if rest == "" && terminalSize != 0 {
-			r.Seek(int64(offset+1), io.SeekStart)
-			return offset + 1, nil
+		if rest == "" && children != terminal {
+			return terminal, nil
 		}
 
-		r.Seek(int64(offset+terminalSize+1), io.SeekStart)
+		r.Seek(int64(children), io.SeekStart)
 		child, label, matched, err := findTrieEdge(r, rest)
 		if err != nil {
 			return 0, err

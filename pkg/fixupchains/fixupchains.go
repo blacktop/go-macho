@@ -39,10 +39,10 @@ func (dcf *DyldChainedFixups) Parse() (*DyldChainedFixups, error) {
 		return dcf, nil
 	}
 
-	dcf.fixups = make(map[uint64]Fixup)
 	dcf.walked = walkedFixups{}
 	for segIdx := range dcf.Starts {
 		dcf.Starts[segIdx].Fixups = dcf.Starts[segIdx].Fixups[:0]
+		dcf.Starts[segIdx].unsorted = false
 		if err := dcf.walkSegmentChains(segIdx); err != nil {
 			return nil, err
 		}
@@ -58,6 +58,7 @@ func (dcf *DyldChainedFixups) walkSegmentChains(segIdx int) error {
 	if start.PageStarts == nil {
 		return nil
 	}
+	page := fixupPage{start: start}
 	for pageIndex := uint16(0); pageIndex < start.PageCount; pageIndex++ {
 		chainStarts, err := start.pageChainStarts(int(pageIndex))
 		if err != nil {
@@ -65,7 +66,7 @@ func (dcf *DyldChainedFixups) walkSegmentChains(segIdx int) error {
 		}
 		for _, chainStart := range chainStarts {
 			offsetInPage := chainStart &^ DYLD_CHAINED_PTR_START_LAST
-			if err := dcf.walkDcFixupChain(segIdx, pageIndex, offsetInPage); err != nil {
+			if err := dcf.walkDcFixupChain(&page, pageIndex, offsetInPage); err != nil {
 				return err
 			}
 		}
@@ -279,6 +280,11 @@ func (dcf *DyldChainedFixups) EnsureImports() error {
 	if dcf.importsParsed {
 		return nil
 	}
+	if dcf.r != nil { // the header has the count and the format of the imports
+		if err := dcf.ParseStarts(); err != nil {
+			return err
+		}
+	}
 	if dcf.ImportsCount == 0 {
 		dcf.Imports = dcf.Imports[:0]
 		dcf.importsParsed = true
@@ -428,28 +434,37 @@ func (dcf *DyldChainedFixups) decodeRebaseTarget(
 	}
 }
 
+// fixupPage is the page whose chains are being walked. Its data is read once.
+type fixupPage struct {
+	start  *DyldChainedStarts
+	loaded bool
+	base   uint64 // file offset of the loaded page
+	data   []byte // what could be read from base on
+	buf    []byte // holds data and is reused by the next page
+}
+
 func (dcf *DyldChainedFixups) walkDcFixupChain(
-	segIdx int, pageIndex uint16, offsetInPage DCPtrStart,
+	page *fixupPage, pageIndex uint16, offsetInPage DCPtrStart,
 ) error {
-	start := &dcf.Starts[segIdx]
+	start := page.start
 	step, ok := stride(start.PointerFormat)
 	if !ok {
 		return fmt.Errorf("unsupported pointer chain format: %d", start.PointerFormat)
 	}
 
-	page, err := start.pageOffset(pageIndex)
+	base, err := start.pageOffset(pageIndex)
 	if err != nil {
 		return err
 	}
 	for offset := uint64(offsetInPage); ; {
-		if err := start.checkInPage(page, offset); err != nil {
+		if err := start.checkInPage(base, offset); err != nil {
 			return err
 		}
-		raw, err := dcf.readFixup(start, page+offset)
+		raw, err := dcf.readPageFixup(page, base, offset)
 		if err != nil {
 			return err
 		}
-		if err := dcf.addFixup(start, raw, page+offset); err != nil {
+		if err := dcf.addFixup(start, raw, base+offset); err != nil {
 			return err
 		}
 		next := chainNext(start.PointerFormat, raw)
@@ -457,6 +472,45 @@ func (dcf *DyldChainedFixups) walkDcFixupChain(
 			return nil
 		}
 		offset += next * step
+	}
+}
+
+// readPageFixup reads the raw fixup at offset in the page that starts at base.
+func (dcf *DyldChainedFixups) readPageFixup(page *fixupPage, base, offset uint64) (uint64, error) {
+	format := page.start.PointerFormat
+	size := uint64(pointerSize(format))
+	if err := page.start.checkInSegment(base+offset, size); err != nil {
+		return 0, err
+	}
+	if !page.loaded || page.base != base {
+		dcf.loadPage(page, base)
+	}
+	if end := offset + size; end <= uint64(len(page.data)) {
+		return dcf.rawPointer(page.data[offset:end]), nil
+	}
+	return dcf.readRawPointer(format, base+offset)
+}
+
+// loadPage reads the page that starts at base, and the end of a fixup that
+// crosses into the next page. It reports no error: a fixup outside the data
+// that could be read is read on its own, and that reports why it cannot be. If
+// the read fails other than at the end of the file, that is every fixup.
+func (dcf *DyldChainedFixups) loadPage(page *fixupPage, base uint64) {
+	page.loaded, page.base, page.data = true, base, nil
+	if dcf.sr == nil {
+		return
+	}
+	start := page.start
+	size := uint64(start.PageSize) + uint64(pointerSize(start.PointerFormat)) - 1
+	if page.buf == nil {
+		page.buf = make([]byte, size)
+	}
+	if start.placed {
+		size = min(size, start.dataSize-(base-start.SegmentOffset))
+	}
+	n, err := dcf.sr.ReadAt(page.buf[:size], int64(base))
+	if err == nil || err == io.EOF {
+		page.data = page.buf[:n]
 	}
 }
 
@@ -513,7 +567,7 @@ func (w *walkedFixups) add(offset, size uint64) error {
 	return nil
 }
 
-// addFixup records the fixup that raw encodes, and indexes rebases by target.
+// addFixup records the fixup that raw encodes.
 func (dcf *DyldChainedFixups) addFixup(start *DyldChainedStarts, raw, fixupLocation uint64) error {
 	size := uint64(pointerSize(start.PointerFormat))
 	if err := dcf.walked.add(fixupLocation, size); err != nil {
@@ -529,10 +583,10 @@ func (dcf *DyldChainedFixups) addFixup(start *DyldChainedStarts, raw, fixupLocat
 				bind.Ordinal(), fixupLocation, len(dcf.Imports))
 		}
 	}
-	start.Fixups = append(start.Fixups, fixup)
-	if rebase, ok := fixup.(Rebase); ok {
-		dcf.fixups[rebase.Target()] = fixup
+	if n := len(start.Fixups); n > 0 && start.Fixups[n-1].Offset() > fixupLocation {
+		start.unsorted = true
 	}
+	start.Fixups = append(start.Fixups, fixup)
 	return nil
 }
 
@@ -578,10 +632,15 @@ func (dcf *DyldChainedFixups) readRawPointer(format DCPtrKind, offset uint64) (u
 	if n != size {
 		return 0, fmt.Errorf("short read at %#x", offset)
 	}
-	if size == 4 {
-		return uint64(dcf.bo.Uint32(buf[:4])), nil
+	return dcf.rawPointer(buf[:size]), nil
+}
+
+// rawPointer decodes a pointer of 4 or 8 bytes.
+func (dcf *DyldChainedFixups) rawPointer(data []byte) uint64 {
+	if len(data) == 4 {
+		return uint64(dcf.bo.Uint32(data))
 	}
-	return dcf.bo.Uint64(buf[:8]), nil
+	return dcf.bo.Uint64(data)
 }
 
 func (dcf *DyldChainedFixups) parseImports() error {
@@ -628,7 +687,7 @@ func (dcf *DyldChainedFixups) readImportTable() ([]Import, error) {
 	case DC_IMPORT_ADDEND64:
 		return readImports[DyldChainedImportAddend64](dcf)
 	default:
-		return nil, nil
+		return nil, fmt.Errorf("unknown imports format %d", dcf.ImportsFormat)
 	}
 }
 
@@ -722,94 +781,79 @@ func (dcf *DyldChainedFixups) IsRebase(addr, preferredLoadAddress uint64) (uint6
 	}
 }
 
+// IsBind decodes raw pointer bits using PointerFormat and reports whether they
+// encode a bind. It returns the import and the addend to its address: the sum of
+// the addends in the pointer and in the import table.
 func (dcf *DyldChainedFixups) IsBind(addr uint64) (*DcfImport, int64, bool) {
 	if err := dcf.EnsureImports(); err != nil {
 		return nil, 0, false
 	}
-	if len(dcf.Imports) == 0 {
+	ordinal, addend, ok := decodeBind(dcf.PointerFormat, addr)
+	if !ok || ordinal >= uint64(len(dcf.Imports)) {
 		return nil, 0, false
 	}
+	imp := &dcf.Imports[ordinal]
+	return imp, addend + int64(imp.Addend()), true
+}
 
-	switch dcf.PointerFormat {
-	case DYLD_CHAINED_PTR_ARM64E:
-		fallthrough
-	case DYLD_CHAINED_PTR_ARM64E_USERLAND:
-		fallthrough
-	case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
-		fallthrough
-	case DYLD_CHAINED_PTR_ARM64E_KERNEL:
-		fallthrough
-	case DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
-		if !DcpArm64eIsBind(addr) {
-			return nil, 0, false
-		}
-		if DcpArm64eIsAuth(addr) { // is auth-bind
-			if dcf.PointerFormat == DYLD_CHAINED_PTR_ARM64E_USERLAND24 {
-				ord := DyldChainedPtrArm64eAuthBind24{Pointer: addr}.Ordinal()
-				if ord > uint64(len(dcf.Imports)-1) {
-					return nil, 0, false // OOB
-				}
-				return &dcf.Imports[ord], 0, true
-			}
-			ord := DyldChainedPtrArm64eAuthBind{Pointer: addr}.Ordinal()
-			if ord > uint64(len(dcf.Imports)-1) {
-				return nil, 0, false // OOB
-			}
-			return &dcf.Imports[ord], 0, true
-		}
-		if dcf.PointerFormat == DYLD_CHAINED_PTR_ARM64E_USERLAND24 {
-			ord := DyldChainedPtrArm64eAuthBind24{Pointer: addr}.Ordinal()
-			if ord > uint64(len(dcf.Imports)-1) {
-				return nil, 0, false // OOB
-			}
-			return &dcf.Imports[ord], DyldChainedPtrArm64eBind{Pointer: addr}.SignExtendedAddend(), true
-		}
-		ord := DyldChainedPtrArm64eAuthBind{Pointer: addr}.Ordinal()
-		if ord > uint64(len(dcf.Imports)-1) {
-			return nil, 0, false // OOB
-		}
-		return &dcf.Imports[ord], DyldChainedPtrArm64eBind{Pointer: addr}.SignExtendedAddend(), true
+// decodeBind returns the import ordinal and the addend in the raw pointer, if it
+// is a bind.
+func decodeBind(format DCPtrKind, raw uint64) (ordinal uint64, addend int64, ok bool) {
+	switch format {
+	case DYLD_CHAINED_PTR_ARM64E, DYLD_CHAINED_PTR_ARM64E_USERLAND,
+		DYLD_CHAINED_PTR_ARM64E_USERLAND24, DYLD_CHAINED_PTR_ARM64E_KERNEL,
+		DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
+		return decodeBindArm64e(format, raw)
 	case DYLD_CHAINED_PTR_64, DYLD_CHAINED_PTR_64_OFFSET:
-		if !Generic64IsBind(addr) {
-			return nil, 0, false
-		}
-		ord := DyldChainedPtr64Bind{Pointer: addr}.Ordinal()
-		if ord > uint64(len(dcf.Imports)-1) {
-			return nil, 0, false // OOB
-		}
-		return &dcf.Imports[ord], int64(DyldChainedPtr64Bind{Pointer: addr}.Addend()), true
+		bind := DyldChainedPtr64Bind{Pointer: raw}
+		return bind.Ordinal(), int64(bind.Addend()), bind.IsBind()
 	case DYLD_CHAINED_PTR_32:
-		if !Generic32IsBind(uint32(addr)) {
-			return nil, 0, false
-		}
-		ord := DyldChainedPtr32Bind{Pointer: uint32(addr)}.Ordinal()
-		if ord > uint64(len(dcf.Imports)-1) {
-			return nil, 0, false // OOB
-		}
-		return &dcf.Imports[ord], int64(DyldChainedPtr32Bind{Pointer: uint32(addr)}.Addend()), true
-	case DYLD_CHAINED_PTR_64_KERNEL_CACHE, DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE:
-		return nil, 0, false
+		bind := DyldChainedPtr32Bind{Pointer: uint32(raw)}
+		return bind.Ordinal(), int64(bind.Addend()), bind.IsBind()
 	default:
-		return nil, 0, false
+		return 0, 0, false
 	}
 }
 
-// LookupByTarget returns all fixups that point to the given target address.
+func decodeBindArm64e(format DCPtrKind, raw uint64) (ordinal uint64, addend int64, ok bool) {
+	bind := DyldChainedPtrArm64eBind{Pointer: raw}
+	ordinal = bind.Ordinal()
+	if format == DYLD_CHAINED_PTR_ARM64E_USERLAND24 {
+		ordinal = DyldChainedPtrArm64eBind24{Pointer: raw}.Ordinal()
+	}
+	if !DcpArm64eIsAuth(raw) { // an authenticated bind has its diversity there
+		addend = bind.SignExtendedAddend()
+	}
+	return ordinal, addend, bind.IsBind()
+}
+
+// LookupByTarget returns all fixups that point to the given target address, in
+// the order in which the chains list them.
 // This only includes rebases (including auth rebases), not binds.
 // Note: This requires the chains to be walked first (calls Parse if needed).
 func (dcf *DyldChainedFixups) LookupByTarget(targetOffset uint64) []Fixup {
-	// Ensure chains have been walked to populate the fixups map
+	return slices.Clone(dcf.fixupsTo(targetOffset))
+}
+
+// fixupsTo returns the rebases to target. The first call indexes all rebases.
+func (dcf *DyldChainedFixups) fixupsTo(target uint64) []Fixup {
 	if !dcf.chainsParsed {
 		if _, err := dcf.Parse(); err != nil {
 			return nil
 		}
 	}
-
-	// For now, return single fixup as slice for compatibility
-	if f, ok := dcf.fixups[targetOffset]; ok {
-		return []Fixup{f}
-	}
-	return nil
+	dcf.indexTargets.Do(func() {
+		dcf.targets = make(map[uint64][]Fixup)
+		for i := range dcf.Starts {
+			for _, fixup := range dcf.Starts[i].Fixups {
+				if rebase, ok := fixup.(Rebase); ok {
+					to := rebase.Target()
+					dcf.targets[to] = append(dcf.targets[to], fixup)
+				}
+			}
+		}
+	})
+	return dcf.targets[target]
 }
 
 // LookupByOffset returns the fixup at the given file offset (where the fixup is located).
@@ -822,38 +866,50 @@ func (dcf *DyldChainedFixups) LookupByOffset(fileOffset uint64) (Fixup, bool) {
 		}
 	}
 
-	if dcf.Starts == nil {
-		return nil, false
-	}
-
-	// Search through all segments
-	for _, seg := range dcf.Starts {
-		for _, fixup := range seg.Fixups {
-			if fixup.Offset() == fileOffset {
-				return fixup, true
-			}
+	for i := range dcf.Starts {
+		if fixup, ok := dcf.Starts[i].fixupAt(fileOffset); ok {
+			return fixup, true
 		}
 	}
 	return nil, false
 }
 
-// GetAuthRebase returns the auth rebase at the given target, if it exists.
+// fixupAt returns the segment's fixup at the file offset.
+func (s *DyldChainedStarts) fixupAt(offset uint64) (Fixup, bool) {
+	var i int
+	if s.unsorted {
+		i = slices.IndexFunc(s.Fixups, func(f Fixup) bool { return f.Offset() == offset })
+	} else {
+		i = sort.Search(len(s.Fixups), func(i int) bool { return s.Fixups[i].Offset() >= offset })
+	}
+	if i < 0 || i == len(s.Fixups) || s.Fixups[i].Offset() != offset {
+		return nil, false
+	}
+	return s.Fixups[i], true
+}
+
+// GetAuthRebase returns the auth rebase at the given target, if it exists. If
+// there are several, it returns the last one; LookupByTarget returns all.
 // This is useful for quickly checking if a pointer is authenticated and getting its diversity.
 // Note: This requires the chains to be walked first (calls Parse if needed).
 func (dcf *DyldChainedFixups) GetAuthRebase(targetOffset uint64) (Auth, bool) {
-	// Ensure chains have been walked to populate the fixups map
-	if !dcf.chainsParsed {
-		if _, err := dcf.Parse(); err != nil {
-			return nil, false
-		}
-	}
-
-	if fixup, ok := dcf.fixups[targetOffset]; ok {
-		if auth, ok := fixup.(Auth); ok {
+	fixups := dcf.fixupsTo(targetOffset)
+	for i := len(fixups) - 1; i >= 0; i-- {
+		if auth, ok := asAuth(fixups[i]); ok {
 			return auth, true
 		}
 	}
 	return nil, false
+}
+
+// asAuth returns fixup as an Auth if it is authenticated. Kernel cache rebases
+// have one type whether they are or not.
+func asAuth(fixup Fixup) (Auth, bool) {
+	if rebase, ok := fixup.(DyldChainedPtr64KernelCacheRebase); ok && rebase.IsAuth() == 0 {
+		return nil, false
+	}
+	auth, ok := fixup.(Auth)
+	return auth, ok
 }
 
 func (dcf *DyldChainedFixups) GetFixupAtOffset(offset uint64) (Fixup, error) {
@@ -884,12 +940,6 @@ func (dcf *DyldChainedFixups) GetFixupAtOffset(offset uint64) (Fixup, error) {
 // findFixup returns the fixup at offset, which must lie in start's segment, or
 // ErrNoFixupAtOffset if no chain on its page reaches it.
 func (dcf *DyldChainedFixups) findFixup(start *DyldChainedStarts, offset uint64) (Fixup, error) {
-	// Check if this offset is properly aligned for the pointer format
-	pointerSize := uint64(pointerSize(start.PointerFormat))
-	if offset%pointerSize != 0 {
-		return nil, ErrNoFixupAtOffset
-	}
-
 	// Calculate page boundaries
 	pageSize := uint64(start.PageSize)
 	segStart := start.SegmentOffset
@@ -897,13 +947,9 @@ func (dcf *DyldChainedFixups) findFixup(start *DyldChainedStarts, offset uint64)
 	pageContentStart := segStart + pageIndex*pageSize
 	offsetInPage := offset - pageContentStart
 
-	// Check if this offset could be part of a chain based on stride alignment
 	strideVal, ok := stride(start.PointerFormat)
 	if !ok {
 		return nil, fmt.Errorf("unsupported pointer chain format: %d", start.PointerFormat)
-	}
-	if offsetInPage%strideVal != 0 {
-		return nil, ErrNoFixupAtOffset
 	}
 
 	chainStarts, err := start.pageChainStarts(int(pageIndex))
@@ -912,6 +958,10 @@ func (dcf *DyldChainedFixups) findFixup(start *DyldChainedStarts, offset uint64)
 	}
 	for _, chainStart := range chainStarts {
 		chainOffset := uint64(chainStart &^ DYLD_CHAINED_PTR_START_LAST)
+		// A chain goes forward in strides from its start, which need not be aligned.
+		if offsetInPage < chainOffset || (offsetInPage-chainOffset)%strideVal != 0 {
+			continue
+		}
 		found, fixup, err := dcf.checkChainForOffset(
 			start, pageContentStart, chainOffset, offsetInPage)
 		if err != nil {

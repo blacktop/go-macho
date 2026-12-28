@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"sync"
 
 	"github.com/blacktop/go-macho/types"
 )
@@ -13,7 +14,8 @@ type DyldChainedFixups struct {
 	PointerFormat  DCPtrKind
 	Starts         []DyldChainedStarts
 	Imports        []DcfImport
-	fixups         map[uint64]Fixup // keyed by target file offset
+	indexTargets   sync.Once
+	targets        map[uint64][]Fixup // rebases by target, built by indexTargets
 	walked         walkedFixups
 	r              *bytes.Reader
 	sr             types.MachoReader
@@ -161,6 +163,7 @@ type DyldChainedStarts struct {
 	ChainStarts []uint16
 	Fixups      []Fixup
 
+	unsorted bool   // Fixups are not in the order of their offsets
 	placed   bool   // SetSegment was called
 	dataSize uint64 // of the segment's data in the file, if placed
 }

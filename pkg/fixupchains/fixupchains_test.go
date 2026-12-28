@@ -9,43 +9,23 @@ import (
 	"github.com/blacktop/go-macho/types"
 )
 
+type lookupTest struct {
+	name          string
+	fixups        []Fixup
+	targetOffset  uint64
+	wantFound     bool
+	wantAuth      bool
+	wantDiversity uint64
+}
+
 func TestLookupFunctionality(t *testing.T) {
-	tests := []struct {
-		name          string
-		setupFixups   func() *DyldChainedFixups
-		targetOffset  uint64
-		wantFound     bool
-		wantAuth      bool
-		wantDiversity uint64
-	}{
+	for _, tt := range []lookupTest{
 		{
 			name: "lookup auth rebase by target",
-			setupFixups: func() *DyldChainedFixups {
-				dcf := &DyldChainedFixups{
-					fixups: make(map[uint64]Fixup),
-					Starts: []DyldChainedStarts{
-						{
-							DyldChainedStartsInSegment: DyldChainedStartsInSegment{
-								PointerFormat: DYLD_CHAINED_PTR_ARM64E,
-							},
-							Fixups: []Fixup{},
-						},
-					},
-				}
-
-				// Create an auth rebase fixup
-				authRebase := DyldChainedPtrArm64eAuthRebase{
-					Pointer: 0x1234567890ABCDEF, // Example pointer with diversity
-					Fixup:   0x1000,
-				}
-
-				// Add to both places
-				dcf.Starts[0].Fixups = append(dcf.Starts[0].Fixups, authRebase)
-				dcf.fixups[authRebase.Target()] = authRebase
-				dcf.chainsParsed = true
-
-				return dcf
-			},
+			fixups: []Fixup{DyldChainedPtrArm64eAuthRebase{
+				Pointer: 0x1234567890ABCDEF, // Example pointer with diversity
+				Fixup:   0x1000,
+			}},
 			targetOffset:  types.ExtractBits(0x1234567890ABCDEF, 0, 32), // Target from the pointer
 			wantFound:     true,
 			wantAuth:      true,
@@ -53,93 +33,40 @@ func TestLookupFunctionality(t *testing.T) {
 		},
 		{
 			name: "lookup regular rebase by target",
-			setupFixups: func() *DyldChainedFixups {
-				dcf := &DyldChainedFixups{
-					fixups: make(map[uint64]Fixup),
-					Starts: []DyldChainedStarts{
-						{
-							DyldChainedStartsInSegment: DyldChainedStartsInSegment{
-								PointerFormat: DYLD_CHAINED_PTR_64,
-							},
-							Fixups: []Fixup{},
-						},
-					},
-				}
-
-				// Create a regular rebase fixup
-				rebase := DyldChainedPtr64Rebase{
-					Pointer: 0x0000000100000000,
-					Fixup:   0x2000,
-				}
-
-				// Add to both places
-				dcf.Starts[0].Fixups = append(dcf.Starts[0].Fixups, rebase)
-				dcf.fixups[rebase.Target()] = rebase
-				dcf.chainsParsed = true
-
-				return dcf
+			fixups: []Fixup{
+				DyldChainedPtr64Rebase{Pointer: 0x0000000100000000, Fixup: 0x2000},
 			},
-			targetOffset:  types.ExtractBits(0x0000000100000000, 0, 36), // Target from the pointer
-			wantFound:     true,
-			wantAuth:      false,
-			wantDiversity: 0,
+			targetOffset: types.ExtractBits(0x0000000100000000, 0, 36), // Target from the pointer
+			wantFound:    true,
 		},
 		{
-			name: "lookup non-existent target",
-			setupFixups: func() *DyldChainedFixups {
-				return &DyldChainedFixups{
-					fixups:       make(map[uint64]Fixup),
-					Starts:       []DyldChainedStarts{},
-					chainsParsed: true,
-				}
-			},
-			targetOffset:  0x9999,
-			wantFound:     false,
-			wantAuth:      false,
-			wantDiversity: 0,
+			name:         "lookup non-existent target",
+			targetOffset: 0x9999,
 		},
+	} {
+		t.Run(tt.name, tt.run)
 	}
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			dcf := tt.setupFixups()
-
-			fixups := dcf.LookupByTarget(tt.targetOffset)
-			found := len(fixups) > 0
-			if found != tt.wantFound {
-				t.Errorf("LookupByTarget() found = %v, want %v", found, tt.wantFound)
-				return
-			}
-
-			if !found {
-				return
-			}
-
-			// Test GetAuthRebase for auth fixups
-			if tt.wantAuth {
-				auth, ok := dcf.GetAuthRebase(tt.targetOffset)
-				if !ok {
-					t.Error("GetAuthRebase() failed to find auth fixup")
-					return
-				}
-
-				if diversity := auth.Diversity(); diversity != tt.wantDiversity {
-					t.Errorf("Diversity() = %v, want %v", diversity, tt.wantDiversity)
-				}
-			}
-
-			// Verify the fixup is the correct type
-			fixup := fixups[0]
-			if tt.wantAuth {
-				if _, ok := fixup.(Auth); !ok {
-					t.Errorf("Expected Auth fixup, got %T", fixup)
-				}
-			} else {
-				if _, ok := fixup.(Rebase); !ok {
-					t.Errorf("Expected Rebase fixup, got %T", fixup)
-				}
-			}
-		})
+func (tt lookupTest) run(t *testing.T) {
+	dcf := &DyldChainedFixups{
+		Starts:       []DyldChainedStarts{{Fixups: tt.fixups}},
+		chainsParsed: true,
+	}
+	fixups := dcf.LookupByTarget(tt.targetOffset)
+	if found := len(fixups) > 0; found != tt.wantFound {
+		t.Fatalf("LookupByTarget() found = %v, want %v", found, tt.wantFound)
+	}
+	auth, isAuth := dcf.GetAuthRebase(tt.targetOffset)
+	if isAuth != tt.wantAuth {
+		t.Fatalf("GetAuthRebase() found = %v, want %v", isAuth, tt.wantAuth)
+	}
+	if isAuth && auth.Diversity() != tt.wantDiversity {
+		t.Errorf("Diversity() = %v, want %v", auth.Diversity(), tt.wantDiversity)
+	}
+	// Verify the fixup is the correct type
+	if tt.wantFound && fixups[0] != tt.fixups[0] {
+		t.Errorf("LookupByTarget() = %#v, want %#v", fixups[0], tt.fixups[0])
 	}
 }
 
@@ -240,7 +167,6 @@ func mockChainedFixups() *DyldChainedFixups {
 			{Name: "_printf", Import: DyldChainedImport(0x123)},
 			{Name: "_malloc", Import: DyldChainedImport(0x456)},
 		},
-		fixups:         make(map[uint64]Fixup),
 		metadataParsed: true,
 		importsParsed:  true,
 		chainsParsed:   false,

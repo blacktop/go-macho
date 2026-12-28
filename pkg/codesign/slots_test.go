@@ -78,13 +78,15 @@ func TestCodeSlotsMatchTheirBytes(t *testing.T) {
 
 func TestCodeSlotDescMatchesFormat(t *testing.T) {
 	null := types.NULL_PAGE_SHA256_HASH
-	for _, page := range []uint32{0, 0xa, 0xfff, 0x1000, 0xffff, 0x10000, 0xabcdef, 1<<32 - 1} {
-		slot := &types.CodeSlot{Index: page / 7, Page: page, Hash: null}
+	for _, page := range []uint64{
+		0, 0xa, 0xfff, 0x1000, 0xffff, 0x10000, 0xabcdef, 1<<32 - 1, 1 << 32, 0x123456789000,
+	} {
+		slot := &types.CodeSlot{Index: uint32(page / 7), Hash: null}
 		// Only a SHA-256 directory can have the SHA-256 of a null page.
 		cd := &types.CodeDirectory{}
 		cd.Header.HashType = types.HASHTYPE_SHA256_TRUNCATED
 		want := fmt.Sprintf("Slot   %d (File page @0x%04X):\t%x", slot.Index, page, null)
-		if got := string(appendCodeSlotDesc(nil, cd, slot)); got != want {
+		if got := string(appendCodeSlotDesc(nil, cd, slot, page)); got != want {
 			t.Errorf("desc = %q, want %q", got, want)
 		}
 	}

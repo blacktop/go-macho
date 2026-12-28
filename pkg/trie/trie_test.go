@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -411,5 +412,101 @@ func TestWalkTrieRejectsCycleThroughTerminal(t *testing.T) {
 				t.Fatalf("offset = %#x, err = %v, want %#x, %q", offset, err, tc.offset, tc.want)
 			}
 		})
+	}
+}
+
+// longTerminalTrie has the re-export "_a", whose terminal takes the given size,
+// and its child "_ab", a regular export of address 0x10.
+func longTerminalTrie(t *testing.T, size int) (data []byte, importName string) {
+	t.Helper()
+	importName = strings.Repeat("n", size-3) // after the flags and the ordinal
+	data = []byte{0, 1, '_', 'a', 0, 6}
+	data = binary.AppendUvarint(data, uint64(size))
+	data = append(append(data, 0x08, 1), importName...)
+	data = append(data, 0, 1, 'b', 0)
+	child := len(data) + 2 // the offset itself takes two bytes
+	data = append(data, byte(child)|0x80, byte(child>>7))
+	return append(data, 2, 0, 0x10, 0), importName
+}
+
+func TestTerminalSizeOfSeveralBytes(t *testing.T) {
+	for _, size := range []int{127, 128, 300, 16000} { // child offsets have 14 bits
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			data, importName := longTerminalTrie(t, size)
+			want := []TrieExport{
+				{Name: "_a", ReExport: importName, Flags: 0x08, Other: 1},
+				{Name: "_ab", Address: 0x10},
+			}
+			exports, err := ParseTrieExports(bytes.NewReader(data), 0)
+			if err != nil || !slices.Equal(exports, want) {
+				t.Fatalf("exports = %v, %v, want %v", exports, err, want)
+			}
+			for _, export := range want {
+				requireWalk(t, data, export)
+			}
+		})
+	}
+}
+
+// requireWalk checks that WalkTrie finds the payload of the export want.
+func requireWalk(t *testing.T, data []byte, want TrieExport) {
+	t.Helper()
+	r := bytes.NewReader(data)
+	offset, err := WalkTrie(r, want.Name)
+	if err != nil || int64(offset) != r.Size()-int64(r.Len()) {
+		t.Fatalf("WalkTrie(%q) = %#x, %v with %d bytes left", want.Name, offset, err, r.Len())
+	}
+	if got, err := ReadExport(r, want.Name, 0); err != nil || *got != want {
+		t.Errorf("export = %v, %v, want %v", got, err, want)
+	}
+}
+
+func TestTerminalSizePastTrie(t *testing.T) {
+	// 128 bytes of terminal follow the size, and then nothing for a child count.
+	data := append([]byte{0x81, 0x01}, make([]byte, 128)...)
+	want := "terminal size 0x81 of trie node at offset 0x0 exceeds the 0x82-byte trie"
+	if _, err := ParseTrie(bytes.NewReader(data)); err == nil || err.Error() != want {
+		t.Errorf("ParseTrie: err = %v, want %q", err, want)
+	}
+	if _, err := WalkTrie(bytes.NewReader(data), "a"); err == nil || err.Error() != want {
+		t.Errorf("WalkTrie: err = %v, want %q", err, want)
+	}
+}
+
+func TestReadUleb128Width(t *testing.T) {
+	ones := bytes.Repeat([]byte{0xff}, 9) // 63 bits
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want uint64
+		ok   bool
+	}{
+		{"largest", append(ones[:9:9], 0x01), 1<<64 - 1, true},
+		{"bit 64", append(ones[:9:9], 0x03), 0, false},
+		{"bit 64 alone", append(bytes.Repeat([]byte{0x80}, 9), 0x02), 0, false},
+		{"bit 70", append(bytes.Repeat([]byte{0x80}, 10), 0x01), 0, false},
+		{"zero padding", append([]byte{0x85}, append(bytes.Repeat([]byte{0x80}, 11), 0)...), 5, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ReadUleb128(bytes.NewReader(tc.data))
+			if got != tc.want || (err == nil) != tc.ok {
+				t.Fatalf("value = %#x, err = %v, want %#x, %t", got, err, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestTerminalSizeOverflow(t *testing.T) {
+	// The terminal of "a" takes 2^64+2 bytes, which is 2 in 64 bits.
+	data := []byte{0, 1, 'a', 0, 5,
+		0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 0, 0x10, 0}
+	const want = "terminalSize value: ULEB128 value overflows 64 bits"
+	exports, err := ParseTrieExports(bytes.NewReader(data), 0)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("ParseTrieExports = %v, %v, want %q", exports, err, want)
+	}
+	offset, err := WalkTrie(bytes.NewReader(data), "a")
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("WalkTrie = %#x, %v, want %q", offset, err, want)
 	}
 }

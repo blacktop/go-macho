@@ -34,7 +34,6 @@ func BenchmarkGetFixupAtOffset(b *testing.B) {
 			},
 		},
 		Imports:        make([]DcfImport, 10),
-		fixups:         make(map[uint64]Fixup),
 		metadataParsed: true,
 		importsParsed:  true,
 		chainsParsed:   false,
@@ -76,6 +75,7 @@ func BenchmarkGetFixupAtOffset(b *testing.B) {
 func BenchmarkLookupByOffsetTraditional(b *testing.B) {
 	// Create a mock with pre-parsed fixups to simulate the traditional approach
 	dcf := &DyldChainedFixups{
+		chainsParsed: true,
 		Starts: []DyldChainedStarts{
 			{
 				Fixups: make([]Fixup, 100), // Simulate 100 fixups

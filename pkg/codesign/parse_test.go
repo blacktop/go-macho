@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -320,6 +321,104 @@ func TestParseCodeDirectoryOutsideData(t *testing.T) {
 			_, err := parseNewestCodeDirectory(tc.change)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPreEncryptSlotsPast255(t *testing.T) {
+	const count = 300
+	code, preEncrypt := testHashes(count), testHashes(count)
+	slices.Reverse(preEncrypt)
+	hdr := struct {
+		types.CdEarliest
+		types.CdScatter
+		types.CdTeamID
+		types.CdCodeLimit64
+		types.CdExecSeg
+		types.CdRuntime
+	}{}
+	start := uint32(8 + binary.Size(hdr))
+	hdr.CdEarliest = types.CdEarliest{
+		Version: types.SUPPORTS_RUNTIME, IdentOffset: start, HashOffset: start + 2,
+		NCodeSlots: count, HashSize: types.HASH_SIZE_SHA256, HashType: types.HASHTYPE_SHA256,
+	}
+	hdr.PreEncryptOffset = hdr.HashOffset + count*types.HASH_SIZE_SHA256
+	var payload bytes.Buffer
+	if err := binary.Write(&payload, binary.BigEndian, hdr); err != nil {
+		t.Fatal(err)
+	}
+	payload.WriteString("a\x00")
+	payload.Write(bytes.Join(append(code, preEncrypt...), nil))
+
+	cs, err := ParseCodeSignature(signatureWithSlots(testSlot{types.CSSLOT_CODEDIRECTORY,
+		testBlob(types.MAGIC_CODEDIRECTORY, payload.String())}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := cs.CodeDirectories[0].PreEncryptSlots
+	if !slices.EqualFunc(got, preEncrypt, bytes.Equal) {
+		t.Errorf("%d pre-encrypt slots, want the %d of the signature", len(got), count)
+	}
+}
+
+func TestCodeSlotPagePast4GiB(t *testing.T) {
+	const pageSize = 1 << 30 // so slot 4 is at 4 GiB
+	cs, err := ParseCodeSignature(signatureWithSlots(testSlot{types.CSSLOT_CODEDIRECTORY,
+		codeDirectoryWithHashes(t, nil, testHashes(6), func(h *types.CdEarliest) {
+			h.PageSize = 30
+		})}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, slot := range cs.CodeDirectories[0].CodeSlots {
+		offset := uint64(i) * pageSize
+		if want := uint32(min(offset, 1<<32-1)); slot.Page != want {
+			t.Errorf("slot %d page = %#x, want %#x", i, slot.Page, want)
+		}
+		if want := fmt.Sprintf("(File page @0x%04X)", offset); !strings.Contains(slot.Desc, want) {
+			t.Errorf("slot %d desc = %q, want %q", i, slot.Desc, want)
+		}
+	}
+}
+
+func TestCodeSlotPageOverflow(t *testing.T) {
+	const largest = 1<<32 - 1
+	for _, tc := range []struct {
+		pageSize uint8
+		slots    int
+		pages    []uint32
+		want     string
+	}{
+		{62, 3, []uint32{0, largest, largest}, ""},
+		{63, 2, []uint32{0, largest}, ""},
+		{63, 3, nil, "code slot 2 with page size 2^63 does not fit"},
+		{64, 1, []uint32{0}, ""},
+		{64, 2, nil, "code slot 1 with page size 2^64 does not fit"},
+		{255, 0, nil, ""},
+		{255, 1, []uint32{0}, ""},
+		{255, 3, nil, "code slot 2 with page size 2^255 does not fit"},
+	} {
+		t.Run(fmt.Sprintf("%d slots of 2^%d", tc.slots, tc.pageSize), func(t *testing.T) {
+			cs, err := ParseCodeSignature(signatureWithSlots(testSlot{types.CSSLOT_CODEDIRECTORY,
+				codeDirectoryWithHashes(t, nil, testHashes(tc.slots), func(h *types.CdEarliest) {
+					h.PageSize = tc.pageSize
+				})}))
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("err = %v, want %q", err, tc.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pages []uint32
+			for _, slot := range cs.CodeDirectories[0].CodeSlots {
+				pages = append(pages, slot.Page)
+			}
+			if !slices.Equal(pages, tc.pages) {
+				t.Errorf("pages = %#x, want %#x", pages, tc.pages)
 			}
 		})
 	}

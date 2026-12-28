@@ -141,6 +141,160 @@ func TestParseImportsSymbolsOutsidePayload(t *testing.T) {
 	}
 }
 
+func TestLibOrdinals(t *testing.T) {
+	for raw, want := range map[uint32]int{
+		0: 0, 1: 1, 127: 127, 128: 128, 200: 200, 0xF0: 240,
+		0xF1: -15, 0xFD: -3, 0xFE: -2, 0xFF: -1,
+	} {
+		imp := DyldChainedImport(1<<9 | 1<<8 | raw)
+		if got := imp.LibOrdinal(); got != want {
+			t.Errorf("8-bit ordinal %#x = %d, want %d", raw, got, want)
+		}
+		if got := (DyldChainedImportAddend{Import: imp}).LibOrdinal(); got != want {
+			t.Errorf("8-bit ordinal %#x with addend = %d, want %d", raw, got, want)
+		}
+	}
+	for raw, want := range map[uint64]int{
+		0: 0, 0xF1: 241, 0x7FFF: 32767, 0x8000: 32768, 0xFFF0: 65520, 0xFFF1: -15, 0xFFFF: -1,
+	} {
+		imp := DyldChainedImport64(1<<32 | 1<<16 | raw)
+		if got := imp.LibOrdinal(); got != want {
+			t.Errorf("16-bit ordinal %#x = %d, want %d", raw, got, want)
+		}
+		if got := (DyldChainedImportAddend64{Import: imp}).LibOrdinal(); got != want {
+			t.Errorf("16-bit ordinal %#x with addend = %d, want %d", raw, got, want)
+		}
+	}
+}
+
+func TestUnknownImportsFormat(t *testing.T) {
+	for _, format := range []ImportFormat{0, 4} {
+		_, err := newTestImports(t, format, 1, []DyldChainedImport{0}, "\x00").Parse()
+		want := fmt.Sprintf("failed to parse imports: unknown imports format %d", format)
+		if err == nil || err.Error() != want {
+			t.Errorf("err = %v, want %q", err, want)
+		}
+	}
+	if _, err := newTestImports(t, 0, 0, []DyldChainedImport{}, "").Parse(); err != nil {
+		t.Errorf("no imports: %v", err)
+	}
+}
+
+func TestIsBind(t *testing.T) {
+	const bind, auth = uint64(1) << 62, uint64(1) << 63
+	const bind64, minusTwo = uint64(1) << 63, uint64(0x7FFFE) << 32
+	for _, tc := range []struct {
+		name         string
+		format       DCPtrKind
+		raw          uint64
+		importAddend int32
+		want         int64
+		ok           bool
+	}{
+		{"arm64e", DYLD_CHAINED_PTR_ARM64E, bind | minusTwo | 1, 0x10, 0xe, true},
+		{"arm64e negative", DYLD_CHAINED_PTR_ARM64E, bind | 1, -8, -8, true},
+		// The bits of the addend are the diversity 0xFFFE here.
+		{"arm64e auth", DYLD_CHAINED_PTR_ARM64E, bind | auth | 0xFFFE<<32 | 1, 0x10, 0x10, true},
+		{"arm64e zero bits", DYLD_CHAINED_PTR_ARM64E_USERLAND, bind | 1<<16 | 1, 4, 4, true},
+		{"userland24", DYLD_CHAINED_PTR_ARM64E_USERLAND24, bind | 3<<32 | 1, 0x10, 0x13, true},
+		{"userland24 auth", DYLD_CHAINED_PTR_ARM64E_USERLAND24, bind | auth | 1, 0x10, 0x10, true},
+		{"userland24 ordinal", DYLD_CHAINED_PTR_ARM64E_USERLAND24, bind | 1<<16 | 1, 0, 0, false},
+		{"arm64e ordinal", DYLD_CHAINED_PTR_ARM64E, bind | auth | 2, 0, 0, false},
+		{"arm64e rebase", DYLD_CHAINED_PTR_ARM64E, auth | 1, 0, 0, false},
+		{"64", DYLD_CHAINED_PTR_64, bind64 | 0xFF<<24 | 1, 1, 0x100, true},
+		{"64 rebase", DYLD_CHAINED_PTR_64_OFFSET, 1, 0, 0, false},
+		{"32", DYLD_CHAINED_PTR_32, 1<<31 | 5<<20 | 1, 0x10, 0x15, true},
+		{"kernel cache", DYLD_CHAINED_PTR_64_KERNEL_CACHE, bind64 | 1, 0, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dcf := newTestImports(t, DC_IMPORT_ADDEND, 2, []DyldChainedImportAddend{
+				{}, {DyldChainedImport(1 << 9), tc.importAddend}}, "\x00_a\x00")
+			if err := dcf.ParseStarts(); err != nil {
+				t.Fatal(err)
+			}
+			dcf.PointerFormat = tc.format
+			imp, addend, ok := dcf.IsBind(tc.raw)
+			if ok != tc.ok || addend != tc.want || ok && imp.Name != "_a" {
+				t.Fatalf("bind = %v, %d, %t, want _a, %d, %t", imp, addend, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+// newBoundChains has one arm64e page with an authenticated bind of the import _x
+// at 8, whose import table entry has the addend 123.
+func newBoundChains(t *testing.T, format ImportFormat) (dcf *DyldChainedFixups, bind uint64) {
+	t.Helper()
+	const importsOffset = 28 + 8 + 24 // the header, the image and the segment starts
+	bind = 1<<63 | 1<<62
+	var payload bytes.Buffer
+	for _, value := range []any{
+		DyldChainedFixupsHeader{StartsOffset: 28, ImportsOffset: importsOffset,
+			SymbolsOffset: importsOffset + 8, ImportsCount: 1, ImportsFormat: format},
+		uint32(1), uint32(8),
+		DyldChainedStartsInSegment{Size: startsSize(1), PageSize: 0x1000,
+			PointerFormat: DYLD_CHAINED_PTR_ARM64E, PageCount: 1},
+		DCPtrStart(8), DyldChainedImportAddend{AddendVal: 123}, []byte("_x\x00"),
+	} {
+		if err := binary.Write(&payload, binary.LittleEndian, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	image := binary.LittleEndian.AppendUint64(make([]byte, 8), bind)
+	var reader types.MachoReader = types.NewCustomSectionReader(
+		bytes.NewReader(image), nil, 0, int64(len(image)))
+	return NewChainedFixups(bytes.NewReader(payload.Bytes()), &reader, binary.LittleEndian), bind
+}
+
+// requireBind checks that raw is a bind of the import that newBoundChains has.
+func requireBind(t *testing.T, dcf *DyldChainedFixups, raw uint64) {
+	t.Helper()
+	imp, addend, ok := dcf.IsBind(raw)
+	if !ok || imp.Name != "_x" || addend != 123 {
+		t.Errorf("bind = %v, %d, %t, want _x, 123", imp, addend, ok)
+	}
+}
+
+func TestIsBindBeforeAndAfterParse(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		t.Run(fmt.Sprintf("early %t", early), func(t *testing.T) {
+			dcf, raw := newBoundChains(t, DC_IMPORT_ADDEND)
+			if early {
+				requireBind(t, dcf, raw)
+			}
+			if _, err := dcf.Parse(); err != nil {
+				t.Fatal(err)
+			}
+			requireBind(t, dcf, raw)
+			fixups := dcf.Starts[0].Fixups
+			if len(dcf.Imports) != 1 || len(fixups) != 1 || fixups[0].(Bind).Name() != "_x" {
+				t.Errorf("imports = %v, fixups = %v, want one of _x", dcf.Imports, fixups)
+			}
+		})
+	}
+}
+
+func TestIsBindUnknownImportsFormat(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		t.Run(fmt.Sprintf("early %t", early), func(t *testing.T) {
+			dcf, raw := newBoundChains(t, 4)
+			if early {
+				if imp, _, ok := dcf.IsBind(raw); ok {
+					t.Errorf("bind before Parse = %v", imp)
+				}
+			}
+			_, err := dcf.Parse()
+			const want = "failed to parse imports: unknown imports format 4"
+			if err == nil || err.Error() != want {
+				t.Errorf("err = %v, want %q", err, want)
+			}
+			if imp, _, ok := dcf.IsBind(raw); ok {
+				t.Errorf("bind after Parse = %v", imp)
+			}
+		})
+	}
+}
+
 func BenchmarkParseImports(b *testing.B) {
 	const count = 10_000
 	var pool bytes.Buffer
