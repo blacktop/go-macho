@@ -46,7 +46,6 @@ func (f *Reader) GetObjCClasses() ([]objc.Class, error) {
 
 	var classes []objc.Class
 
-	ptrSize := f.PointerSize()
 	for _, s := range f.SegmentNames() {
 		if !strings.HasPrefix(s, "__DATA") {
 			continue
@@ -55,15 +54,15 @@ func (f *Reader) GetObjCClasses() ([]objc.Class, error) {
 		if sec == nil {
 			continue
 		}
-		ptrs, err := f.readSectionPointers(sec)
+		slots, err := f.readSectionPointers(sec)
 		if err != nil {
 			return nil, err
 		}
-		for idx, ptr := range ptrs {
-			slotAddr := sec.Addr + uint64(idx)*ptrSize
-			class, err := f.readClassListEntry(slotAddr, ptr)
+		for _, slot := range slots {
+			class, err := f.readClassSlot(
+				slot, f.ResolveSlotPointer(slot.addr, slot.raw), f.GetObjCClass2)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("failed to read objc_class_t at vmaddr %#x: %w", slot.raw, err)
 			}
 			classes = append(classes, *class)
 		}
@@ -72,26 +71,39 @@ func (f *Reader) GetObjCClasses() ([]objc.Class, error) {
 	return f.appendObjCResilientClasses(classes)
 }
 
-func (f *Reader) readClassListEntry(slotAddr, rawPtr uint64) (*objc.Class, error) {
-	addr := f.ResolveSlotPointer(slotAddr, rawPtr)
+// readClassSlot returns the class at addr, which slot resolves to, or only the name
+// in the bind of the slot if the image does not hold the class.
+func (f *Reader) readClassSlot(
+	slot pointerSlot, addr uint64, read func(uint64) (*objc.Class, error),
+) (*objc.Class, error) {
+	class, err := f.readLocalClass(addr, read)
+	if err == nil || !f.HasFixups() {
+		return class, err
+	}
+	name, bindErr := f.GetBindNameAt(slot.addr, slot.raw)
+	if bindErr != nil {
+		return nil, errors.Join(err, bindErr)
+	}
+	return &objc.Class{Name: trimObjCClassBindPrefix(name)}, nil
+}
+
+// readLocalClass does not read a class at 0. A dylib can map that address, but a
+// pointer to it is null.
+func (f *Reader) readLocalClass(
+	addr uint64, read func(uint64) (*objc.Class, error),
+) (*objc.Class, error) {
+	if addr == 0 {
+		return nil, errors.New("class pointer is null")
+	}
 	if c, ok := f.GetObjC(addr); ok {
 		return c.(*objc.Class), nil
 	}
-	class, err := f.GetObjCClass2(addr)
-	if err == nil {
-		f.PutObjC(addr, class)
-		return class, nil
+	class, err := read(addr)
+	if err != nil {
+		return nil, err
 	}
-	if !f.HasFixups() {
-		return nil, fmt.Errorf("failed to read objc_class_t at vmaddr %#x: %v", rawPtr, err)
-	}
-	bindName, bindErr := f.GetBindNameAt(slotAddr, rawPtr)
-	if bindErr != nil {
-		return nil, fmt.Errorf(
-			"failed to read objc_class_t at vmaddr %#x: %w",
-			rawPtr, errors.Join(err, bindErr))
-	}
-	return &objc.Class{Name: trimObjCClassBindPrefix(bindName)}, nil
+	f.PutObjC(addr, class)
+	return class, nil
 }
 
 // GetObjCNonLazyClasses returns an array of Objective-C classes that implement +load
@@ -110,8 +122,8 @@ func (f *Reader) GetObjCNonLazyClasses() ([]objc.Class, error) {
 				if err != nil {
 					return nil, err
 				}
-				for _, ptr := range ptrs {
-					ptr = f.ConvertPointer(ptr)
+				for _, slot := range ptrs {
+					ptr := f.ConvertPointer(slot.raw)
 					if c, ok := f.GetObjC(ptr); ok {
 						classes = append(classes, *c.(*objc.Class))
 					} else {
@@ -253,8 +265,10 @@ func (f *Reader) readObjCClassRecord(
 	if err := binary.Read(f.DataReader(), f.ByteOrder(), &classPtr); err != nil {
 		return classPtr, fmt.Errorf("failed to read %T: %v", classPtr, err)
 	}
-	classPtr.IsaVMAddr = f.ConvertPointer(classPtr.IsaVMAddr)
-	classPtr.SuperclassVMAddr = f.ConvertPointer(classPtr.SuperclassVMAddr)
+	classPtr.IsaVMAddr = f.ResolveSlotPointer(
+		vmaddr+uint64(unsafe.Offsetof(classPtr.IsaVMAddr)), classPtr.IsaVMAddr)
+	classPtr.SuperclassVMAddr = f.ResolveSlotPointer(
+		vmaddr+uint64(unsafe.Offsetof(classPtr.SuperclassVMAddr)), classPtr.SuperclassVMAddr)
 	if decodeBuckets {
 		classPtr.MethodCacheBuckets = f.ConvertPointer(classPtr.MethodCacheBuckets)
 	}
@@ -323,7 +337,7 @@ func (f *Reader) resolveObjCClass(
 			"failed to read objc_class_t at vmaddr: %#x referenced by class %#x; %w",
 			addr, owner, errors.Join(err, bindErr))
 	}
-	return &objc.Class{Name: strings.TrimPrefix(name, "_OBJC_CLASS_$_")}, false, nil
+	return &objc.Class{Name: trimObjCClassBindPrefix(name)}, false, nil
 }
 
 func (f *Reader) boundObjCClass(slot uint64, flags objc.ClassRoFlags) *objc.Class {
@@ -334,12 +348,7 @@ func (f *Reader) boundObjCClass(slot uint64, flags objc.ClassRoFlags) *objc.Clas
 	if flags.IsRoot() {
 		return &objc.Class{Name: name}
 	}
-	if flags.IsMeta() {
-		name = strings.TrimPrefix(name, "_OBJC_METACLASS_$_")
-	} else {
-		name = strings.TrimPrefix(name, "_OBJC_CLASS_$_")
-	}
-	return &objc.Class{Name: name}
+	return &objc.Class{Name: trimObjCClassBindPrefix(name)}
 }
 
 // readObjCClassRO decodes the data shared by static classes and Swift resilient

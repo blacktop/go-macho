@@ -136,7 +136,7 @@ func TestGetSwiftTypesIndirectParentFileData(t *testing.T) {
 			}
 			if tc.bind {
 				f.Loads = append(f.Loads, &DyldInfoOnly{})
-				f.binds = types.Binds{{Name: "_BoundParent", Start: 0x2800}}
+				setBinds(f, types.Bind{Name: "_BoundParent", Start: 0x2800})
 			}
 			checkSwiftContextParent(t, f, tc.want)
 		})

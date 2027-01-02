@@ -1721,16 +1721,17 @@ func (f *File) readProtocolConformance(r io.ReadSeeker, addr uint64) (pcd *swift
 }
 
 func (f *File) readIndirectTypeDescriptor(addr uint64) (*swift.Type, error) {
+	state := f.fixupState()
 	rawPtr, err := f.readRawPointerAtAddress(addr, int(f.pointerSize()))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get indirect type descriptor pointer: %v", err)
 	}
 	if f.customPointerConverter || f.vma.IsContentRebased {
-		return f.readConvertedIndirectType(addr, f.vma.Convert(rawPtr))
+		return f.readConvertedIndirectType(state, addr, f.vma.Convert(rawPtr))
 	}
-	if bindName, ordinal, addend, bindErr := f.bindInfoAt(addr, rawPtr); bindErr == nil {
+	if bindName, ordinal, addend, bindErr := f.bindInfoAt(state, addr, rawPtr); bindErr == nil {
 		if ordinal == types.BIND_SPECIAL_DYLIB_SELF {
-			if localAddr, ok := f.resolveLocalBindAddress(bindName, addend); ok {
+			if localAddr, ok := f.resolveLocalBindAddress(state, bindName, addend); ok {
 				return f.readSwiftTypeContext(localAddr)
 			}
 		}
@@ -1740,27 +1741,26 @@ func (f *File) readIndirectTypeDescriptor(addr uint64) (*swift.Type, error) {
 		}
 		return &swift.Type{Address: bindAddr, Name: bindName}, nil
 	}
-	return f.readConvertedIndirectType(addr, f.resolveSlotPointer(addr, rawPtr))
+	return f.readConvertedIndirectType(state, addr, f.resolveSlotPointer(state, addr, rawPtr))
 }
 
-func (f *File) readConvertedIndirectType(addr, ptr uint64) (*swift.Type, error) {
+func (f *File) readConvertedIndirectType(
+	state *fixupState, addr, ptr uint64,
+) (*swift.Type, error) {
 	if ptr == 0 {
 		clean := addr &^ 1
-		if bind, err := f.GetBindName(clean); err == nil {
+		if bind, err := f.bindName(state, clean); err == nil {
 			return &swift.Type{Address: clean, Name: bind}, nil
 		}
 		return &swift.Type{Address: clean, Name: "<stripped>"}, nil
 	}
-	if bind, err := f.GetBindName(ptr); err == nil {
+	if bind, err := f.bindName(state, ptr); err == nil {
 		return &swift.Type{Address: ptr, Name: bind}, nil
 	}
 	return f.readSwiftTypeContext(ptr)
 }
 
 func (f *File) readSwiftTypeContext(addr uint64) (*swift.Type, error) {
-	if err := f.cr.SeekToAddr(addr); err != nil {
-		return nil, fmt.Errorf("failed to seek to context descriptor %#x: %v", addr, err)
-	}
 	ctx, err := f.getContextDesc(addr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get parent: %v", err)

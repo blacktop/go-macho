@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"strings"
 
 	"github.com/blacktop/go-macho/internal/objcreader"
 	"github.com/blacktop/go-macho/types"
@@ -202,10 +203,54 @@ func (s objcSource) RelativeSelectorBase() uint64 {
 }
 func (s objcSource) ConvertPointer(value uint64) uint64 { return s.vma.Convert(value) }
 func (s objcSource) ResolveSlotPointer(slotAddr, rawPtr uint64) uint64 {
-	return s.resolveSlotPointer(slotAddr, rawPtr)
+	return s.resolveSlotPointer(s.fixupState(), slotAddr, rawPtr)
 }
 func (s objcSource) GetBindNameAt(slotAddr, rawPtr uint64) (string, error) {
-	return s.bindNameAt(slotAddr, rawPtr)
+	return s.bindNameAt(s.fixupState(), slotAddr, rawPtr)
+}
+
+// ObjCClassSymbol returns the class symbol at addr, or "" if there is none. It
+// reports a source that it cannot read only if no other source has the symbol.
+func (s objcSource) ObjCClassSymbol(addr uint64) (string, error) {
+	if name := objcClassName(s.symtabSymbolsAt(addr)); name != "" {
+		return name, nil
+	}
+	var trieErr error
+	if s.DyldExportsTrie() != nil {
+		exports, err := s.loadExports()
+		if name := objcClassName(s.appendExportsAt(nil, exports, addr)); name != "" {
+			return name, nil
+		}
+		trieErr = err
+	}
+	exports, infoErr := s.GetExports()
+	for _, exp := range exports {
+		if exp.Address == addr && strings.HasPrefix(exp.Name, objcClassPrefix) {
+			return exp.Name, nil
+		}
+	}
+	if errors.Is(infoErr, ErrMachODyldInfoNotFound) {
+		infoErr = nil
+	}
+	return "", errors.Join(trieErr, infoErr)
+}
+
+const objcClassPrefix = "_OBJC_CLASS_$_"
+
+// objcClassName skips the Swift symbol that a Swift class stub also has, because
+// that does not give the Objective-C name.
+func objcClassName(syms []Symbol) string {
+	for _, sym := range syms {
+		if strings.HasPrefix(sym.Name, objcClassPrefix) {
+			return sym.Name
+		}
+	}
+	return ""
+}
+
+func (s objcSource) BindNameUnavailable(err error) bool {
+	return errors.Is(err, errNotBind) || errors.Is(err, errNoImports) ||
+		errors.Is(err, ErrMachONoBindInfo)
 }
 func (s objcSource) CheckFileData(addr, size uint64) error  { return s.checkFileData(addr, size) }
 func (s objcSource) HasFileData(addr, size uint64) bool     { return s.hasFileData(addr, size) }
@@ -217,10 +262,6 @@ func (s objcSource) GetUTF16String(addr, count uint64) (string, error) {
 func (s objcSource) CStringUnavailable(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, ErrCStringNoTerminator) ||
 		errors.Is(err, ErrCStringNotFound)
-}
-
-func (s objcSource) BindInfoUnavailable(err error) bool {
-	return errors.Is(err, ErrMachONoBindInfo)
 }
 func (s objcSource) SwiftSymbolicName(addr uint64) (string, error) {
 	return s.swiftSymbolicName(addr)

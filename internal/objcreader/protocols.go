@@ -334,11 +334,11 @@ func (f *Reader) readObjcProtocolSection(
 	}
 	var protocols []objc.Protocol
 	for _, ptr := range ptrs {
-		protAddr := f.ConvertPointer(ptr)
+		protAddr := f.ConvertPointer(ptr.raw)
 		proto, err := f.getOwnedObjcProtocol(protAddr, owned)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read protocol at pointer %#x (converted %#x); %v",
-				ptr, protAddr, err)
+				ptr.raw, protAddr, err)
 		}
 		if proto != nil {
 			protocols = append(protocols, *proto)

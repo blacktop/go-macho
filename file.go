@@ -38,21 +38,11 @@ type File struct {
 	Symtab   *Symtab
 	Dysymtab *Dysymtab
 
-	vma         *types.VMAddrConverter
-	dcf         *fixupchains.DyldChainedFixups
-	exp         []trie.TrieExport
-	exptrieMu   sync.RWMutex
-	exptrieData []byte
-	binds       types.Binds
-	bindsErr    error // why the bind info could not be read
-	rebases     []types.Rebase
-	rebasesDone bool
+	vma *types.VMAddrConverter
+	exp []trie.TrieExport // guarded by fixupsMu
 
-	dyldInfoCacheBuilt    bool
-	dyldInfoRebaseTargets map[uint64]uint64
-	dyldInfoRebaseValues  map[uint64]struct{}
-	dyldInfoBindsByAddr   map[uint64]types.Bind
-	dyldInfoExptrieData   []byte
+	fixupsMu sync.Mutex // held to parse exp or a part of fixups and to replace them
+	fixups   atomic.Pointer[fixupState]
 
 	// Set once a caller can have exp, and so change it. Lookups scan the slice
 	// from then on instead of using its index.
@@ -85,6 +75,36 @@ type File struct {
 	customPointerConverter bool // FileConfig supplied the pointer representation's decoder
 }
 
+// fixupState holds what was parsed from the fixups and the export tries since the
+// last ResetFixupsCache. Each part is built on first use and then does not change.
+type fixupState struct {
+	chained         atomic.Pointer[fixupchains.DyldChainedFixups]
+	binds           atomic.Pointer[bindInfo]
+	rebases         atomic.Pointer[rebaseInfo]
+	rebaseTargets   atomic.Pointer[rebaseTargets]
+	exports         atomic.Pointer[[]byte] // the trie of LC_DYLD_EXPORTS_TRIE
+	dyldInfoExports atomic.Pointer[[]byte] // the trie of LC_DYLD_INFO(_ONLY)
+}
+
+type bindInfo struct {
+	binds  types.Binds
+	err    error // why the bind info could not be read
+	bySlot atomic.Pointer[addressIndex[types.Bind]]
+
+	// Set once a caller can have binds, and so change them.
+	exposed atomic.Bool
+}
+
+type rebaseInfo struct {
+	rebases []types.Rebase
+	err     error // why the rebase info could not be read
+}
+
+type rebaseTargets struct {
+	bySlot map[uint64]uint64
+	values map[uint64]struct{} // the stored pointers
+}
+
 /*
  * Mach-O reader
  */
@@ -93,6 +113,8 @@ var ErrMachOArchNotSupported = errors.New("MachO arch not supported")
 var ErrMachOSectionNotFound = errors.New("MachO missing required section")
 var ErrMachODyldInfoNotFound = errors.New("LC_DYLD_INFO(_ONLY) not found")
 var ErrMachONoBindInfo = errors.New("MachO does not contain bind information (fixups)")
+var errNotBind = errors.New("is not a bind")
+var errNoImports = errors.New("MachO does not contain dyld chained fixups imports")
 
 var ErrCStringNoTerminator = errors.New("cstring has no terminator")
 var ErrCStringNotFound = errors.New("cstring not found")
@@ -1426,7 +1448,9 @@ func (f *File) GetPointerAtAddress(address uint64) (uint64, error) {
 func (f *File) readRawPointerAtAddress(address uint64, size int) (uint64, error) {
 	var buf [8]byte
 	n, err := f.cr.ReadAtAddr(buf[:size], address)
-	if err == nil && n != size {
+	if n == size { // an io.ReaderAt may return io.EOF with the last of its data
+		err = nil
+	} else if err == nil {
 		err = io.ErrUnexpectedEOF
 	}
 	if err != nil {
@@ -1446,25 +1470,47 @@ func (f *File) readPointerAtAddress(address uint64, size int) (uint64, error) {
 	return f.vma.Convert(ptr), nil
 }
 
-// ResetFixupsCache clears the cached dyld chained fixups metadata so subsequent
-// lookups will reparse the load command payload.
+// ResetFixupsCache clears the cached dyld fixups and export tries so subsequent
+// lookups will reparse the load command payloads. A lookup that is already running
+// finishes with the old ones.
 func (f *File) ResetFixupsCache() {
-	f.dcf = nil
-	f.binds = nil
-	f.bindsErr = nil
-	f.rebases = nil
-	f.rebasesDone = false
-	f.dyldInfoCacheBuilt = false
-	f.dyldInfoRebaseTargets = nil
-	f.dyldInfoRebaseValues = nil
-	f.dyldInfoBindsByAddr = nil
-	f.exptrieMu.Lock()
-	f.exptrieData = nil
-	f.dyldInfoExptrieData = nil
-	f.exptrieMu.Unlock()
+	f.fixupsMu.Lock()
+	defer f.fixupsMu.Unlock()
+	f.fixups.Store(new(fixupState))
+	f.exp = nil
+	f.exportsByAddr.Store(nil)
 	if f.vma != nil {
 		f.vma.ChainedPointerFormat = 0
 	}
+}
+
+func (f *File) fixupState() *fixupState {
+	if state := f.fixups.Load(); state != nil {
+		return state
+	}
+	f.fixups.CompareAndSwap(nil, new(fixupState))
+	return f.fixups.Load()
+}
+
+// buildOnce returns the part of a fixupState that is in cell, building it there
+// first if needed. It does not keep an error. build must not call buildOnce.
+func buildOnce[T any](
+	f *File, cell *atomic.Pointer[T], build func() (*T, error),
+) (*T, error) {
+	if part := cell.Load(); part != nil {
+		return part, nil
+	}
+	f.fixupsMu.Lock()
+	defer f.fixupsMu.Unlock()
+	if part := cell.Load(); part != nil {
+		return part, nil
+	}
+	part, err := build()
+	if err != nil {
+		return nil, err
+	}
+	cell.Store(part)
+	return part, nil
 }
 
 // GetSlidPointerAtAddress reads a pointer from a source VM address. A configured pointer converter
@@ -1475,13 +1521,14 @@ func (f *File) GetSlidPointerAtAddress(address uint64) (uint64, error) {
 	if f.customPointerConverter || f.vma.IsContentRebased {
 		return f.readPointerAtAddress(address, int(f.pointerSize()))
 	}
+	state := f.fixupState()
 	offset, offErr := f.vma.GetOffset(address)
 	var rawBuf [8]byte
 	var raw uint64
 	var rawRead bool
 
 	if offErr == nil && f.HasDyldChainedFixups() {
-		dcf, err := f.DyldChainedFixups()
+		dcf, err := f.chainedFixups(state)
 		if err == nil && dcf != nil {
 			if format, fmtErr := dcf.PointerFormatForOffset(offset); fmtErr == nil {
 				size := fixupchains.PointerSize(format)
@@ -1504,27 +1551,25 @@ func (f *File) GetSlidPointerAtAddress(address uint64) (uint64, error) {
 	}
 
 	if !rawRead {
-		if err := f.cr.SeekToAddr(address); err != nil {
-			return 0, fmt.Errorf("failed to Seek to address %#x: %v", address, err)
-		}
-		if err := binary.Read(f.cr, f.ByteOrder, &raw); err != nil {
-			return 0, fmt.Errorf("failed to read pointer @ %#x: %v", address, err)
+		var err error
+		if raw, err = f.readRawPointerAtAddress(address, 8); err != nil {
+			return 0, err
 		}
 	}
 
-	if resolved, ok := f.decodeDyldInfoPointerAtAddress(address, raw); ok {
+	if resolved, ok := f.decodeDyldInfoPointerAtAddress(state, address, raw); ok {
 		return resolved, nil
 	}
 
-	return f.SlidePointer(raw), nil
+	return f.slidePointer(state, raw), nil
 }
 
-func (f *File) decodeChainedPointer(value uint64) (uint64, bool) {
+func (f *File) decodeChainedPointer(state *fixupState, value uint64) (uint64, bool) {
 	if value == 0 || !f.HasDyldChainedFixups() {
 		return 0, false
 	}
 
-	dcf, err := f.DyldChainedFixups()
+	dcf, err := f.chainedFixups(state)
 	if err != nil || dcf == nil {
 		return 0, false
 	}
@@ -1538,46 +1583,31 @@ func (f *File) decodeChainedPointer(value uint64) (uint64, bool) {
 		return 0, false
 	}
 
-	return f.resolveBindTarget(bind.LibOrdinal(), bind.Name, addend, value), true
+	return f.resolveBindTarget(state, bind.LibOrdinal(), bind.Name, addend, value), true
 }
 
-func isRegularLocalExport(exp *trie.TrieExport) bool {
-	return exp != nil &&
-		exp.Flags.Regular() &&
-		!exp.Flags.ReExport() &&
-		!exp.Flags.StubAndResolver() &&
-		exp.Address != 0
-}
-
-func (f *File) loadDyldInfoExportsTrieData(dinfo *DyldInfo) ([]byte, error) {
-	f.exptrieMu.RLock()
-	data := f.dyldInfoExptrieData
-	f.exptrieMu.RUnlock()
-	if data != nil {
-		return data, nil
-	}
-	f.exptrieMu.Lock()
-	defer f.exptrieMu.Unlock()
-	if f.dyldInfoExptrieData != nil {
-		return f.dyldInfoExptrieData, nil
-	}
-	data, err := f.readPayload(uint64(dinfo.ExportOff), uint64(dinfo.ExportSize))
+func (f *File) cachedExportTrie(
+	cell *atomic.Pointer[[]byte], read func() ([]byte, error),
+) ([]byte, error) {
+	data, err := buildOnce(f, cell, func() (*[]byte, error) {
+		data, err := read()
+		return &data, err
+	})
 	if err != nil {
 		return nil, err
 	}
-	f.dyldInfoExptrieData = data
-	return data, nil
+	return *data, nil
 }
 
-func (f *File) readDyldInfoExport(symbol string) (*trie.TrieExport, error) {
-	dinfo := f.anyDyldInfo()
-	if dinfo == nil || dinfo.ExportSize == 0 {
-		return nil, ErrMachODyldInfoNotFound
-	}
-	data, err := f.loadDyldInfoExportsTrieData(dinfo)
-	if err != nil {
-		return nil, err
-	}
+func (f *File) loadDyldInfoExportsTrieData(
+	state *fixupState, dinfo *DyldInfo,
+) ([]byte, error) {
+	return f.cachedExportTrie(&state.dyldInfoExports, func() ([]byte, error) {
+		return f.readPayload(uint64(dinfo.ExportOff), uint64(dinfo.ExportSize))
+	})
+}
+
+func (f *File) findTrieExport(data []byte, symbol string) (*trie.TrieExport, error) {
 	r := bytes.NewReader(data)
 	if _, err := trie.WalkTrie(r, symbol); err != nil {
 		return nil, err
@@ -1585,43 +1615,119 @@ func (f *File) readDyldInfoExport(symbol string) (*trie.TrieExport, error) {
 	return trie.ReadExport(r, symbol, f.preferredLoadAddress())
 }
 
-func (f *File) findLocalExportAddress(symbol string) (uint64, bool) {
-	if f.DyldExportsTrie() != nil {
-		if exp, err := f.GetDyldExport(symbol); err == nil && isRegularLocalExport(exp) {
-			return exp.Address, true
+func (f *File) readDyldInfoExport(
+	state *fixupState, symbol string,
+) (*trie.TrieExport, error) {
+	dinfo := f.anyDyldInfo()
+	if dinfo == nil || dinfo.ExportSize == 0 {
+		return nil, ErrMachODyldInfoNotFound
+	}
+	data, err := f.loadDyldInfoExportsTrieData(state, dinfo)
+	if err != nil {
+		return nil, err
+	}
+	return f.findTrieExport(data, symbol)
+}
+
+// findLocalExport skips re-exports, which another image defines, and exports of an
+// unknown kind, whose value has no known meaning.
+func (f *File) findLocalExport(state *fixupState, symbol string) (*trie.TrieExport, bool) {
+	for _, lookup := range []func(*fixupState, string) (*trie.TrieExport, error){
+		f.readDyldExport, f.readDyldInfoExport,
+	} {
+		exp, err := lookup(state, symbol)
+		if err == nil && !exp.Flags.ReExport() &&
+			(exp.Flags.Regular() || exp.Flags.ThreadLocal() || exp.Flags.Absolute()) {
+			return exp, true
 		}
 	}
-	if exp, err := f.readDyldInfoExport(symbol); err == nil && isRegularLocalExport(exp) {
+	return nil, false
+}
+
+// findBindExport returns the address that dyld binds a pointer to symbol to, if the
+// image exports it. Like dyld, it uses the symbol table only if there is no trie.
+func (f *File) findBindExport(state *fixupState, symbol string) (uint64, bool) {
+	if exp, ok := f.findLocalExport(state, symbol); ok {
+		if exp.Flags.StubAndResolver() {
+			return exp.Other, true // the stub, where Address is the resolver
+		}
 		return exp.Address, true
+	}
+	if f.hasExportsTrie() {
+		return 0, false
+	}
+	for _, sym := range f.externalDefinitions() {
+		if sym.Name == symbol && isExportedDefinition(sym.Type) {
+			return sym.Value, true
+		}
 	}
 	return 0, false
 }
 
-func (f *File) resolveLocalBindAddress(symbol string, addend int64) (uint64, bool) {
-	if addr, ok := f.findLocalExportAddress(symbol); ok {
+func isExportedDefinition(t types.NType) bool {
+	return !t.IsDebugSym() && t.IsDefinedInSection() &&
+		t.IsExternalSym() && !t.IsPrivateExternalSym()
+}
+
+func (f *File) hasExportsTrie() bool {
+	if dxt := f.DyldExportsTrie(); dxt != nil && dxt.Size > 0 {
+		return true
+	}
+	dinfo := f.anyDyldInfo()
+	return dinfo != nil && dinfo.ExportSize > 0
+}
+
+// externalDefinitions returns the part of the symbol table that LC_DYSYMTAB gives
+// for them, or the whole table without that command. It returns none if the part is
+// outside the table.
+func (f *File) externalDefinitions() []Symbol {
+	if f.Symtab == nil {
+		return nil
+	}
+	syms := f.Symtab.Syms
+	if f.Dysymtab == nil {
+		return syms
+	}
+	start := uint64(f.Dysymtab.Iextdefsym)
+	end := start + uint64(f.Dysymtab.Nextdefsym)
+	if end > uint64(len(syms)) {
+		return nil
+	}
+	return syms[start:end]
+}
+
+// resolveLocalBindAddress also finds symbols that the image does not export.
+func (f *File) resolveLocalBindAddress(
+	state *fixupState, symbol string, addend int64,
+) (uint64, bool) {
+	if addr, ok := f.findBindExport(state, symbol); ok {
 		return uint64(int64(addr) + addend), true
 	}
 	if f.Symtab == nil {
 		return 0, false
 	}
-	for _, sym := range f.Symtab.Syms {
-		if sym.Type&types.N_STAB == 0 && sym.Sect != 0 && sym.Name == symbol {
+	for i := range f.Symtab.Syms {
+		sym := &f.Symtab.Syms[i]
+		if sym.Name == symbol && !sym.Type.IsDebugSym() &&
+			(sym.Type.IsDefinedInSection() || sym.Type.IsAbsoluteSym()) {
 			return uint64(int64(sym.Value) + addend), true
 		}
 	}
 	return 0, false
 }
 
-func (f *File) resolveBindTarget(ordinal int, name string, addend int64, raw uint64) uint64 {
+func (f *File) resolveBindTarget(
+	state *fixupState, ordinal int, name string, addend int64, raw uint64,
+) uint64 {
 	switch ordinal {
 	case types.BIND_SPECIAL_DYLIB_SELF:
-		if addr, ok := f.resolveLocalBindAddress(name, addend); ok {
+		if addr, ok := f.resolveLocalBindAddress(state, name, addend); ok {
 			return addr
 		}
 		return 0
-	case types.BIND_SPECIAL_DYLIB_FLAT_LOOKUP:
-		if addr, ok := f.resolveLocalBindAddress(name, addend); ok {
-			return addr
+	case types.BIND_SPECIAL_DYLIB_FLAT_LOOKUP: // dyld searches only exported symbols
+		if addr, ok := f.findBindExport(state, name); ok {
+			return uint64(int64(addr) + addend)
 		}
 		return raw
 	default:
@@ -1640,49 +1746,38 @@ func (f *File) dyldInfoBindOrdinal(dylib string) int {
 	}
 }
 
-func (f *File) buildDyldInfoFixupsCache() error {
-	if f.dyldInfoCacheBuilt {
-		return nil
-	}
-
-	rebases, binds, err := f.dyldInfoFixups()
-	if err != nil {
-		return err
-	}
-
-	f.dyldInfoRebaseTargets = make(map[uint64]uint64)
-	f.dyldInfoRebaseValues = make(map[uint64]struct{})
-	f.dyldInfoBindsByAddr = make(map[uint64]types.Bind)
-
-	for _, rebase := range rebases {
-		addr := rebase.Start + rebase.Offset
-		f.dyldInfoRebaseTargets[addr] = f.normalizeDyldInfoPointer(rebase.Value)
-		f.dyldInfoRebaseValues[rebase.Value] = struct{}{}
-	}
-	for _, bind := range binds {
-		addr := bind.Start + bind.SegOffset
-		if _, exists := f.dyldInfoBindsByAddr[addr]; exists {
-			continue
+// rebaseTargets returns no targets if the rebase info cannot be parsed, which
+// GetRebaseInfo reports. The binds stay usable then.
+func (f *File) rebaseTargets(state *fixupState) *rebaseTargets {
+	rebases, _ := f.rebaseInfo(state)
+	targets, _ := buildOnce(f, &state.rebaseTargets, func() (*rebaseTargets, error) {
+		targets := &rebaseTargets{
+			bySlot: make(map[uint64]uint64), values: make(map[uint64]struct{}),
 		}
-		f.dyldInfoBindsByAddr[addr] = bind
-	}
-
-	f.dyldInfoCacheBuilt = true
-	return nil
+		for _, rebase := range rebases {
+			addr := rebase.Start + rebase.Offset
+			targets.bySlot[addr] = f.normalizeDyldInfoPointer(rebase.Value)
+			targets.values[rebase.Value] = struct{}{}
+		}
+		return targets, nil
+	})
+	return targets
 }
 
-// dyldInfoFixups returns no fixups if there is no LC_DYLD_INFO(_ONLY).
-func (f *File) dyldInfoFixups() ([]types.Rebase, types.Binds, error) {
-	rebases, err := f.GetRebaseInfo()
-	if err != nil && !errors.Is(err, ErrMachODyldInfoNotFound) {
-		return nil, nil, err
+// dyldInfoBind returns the first bind of the slot, or nil.
+func (f *File) dyldInfoBind(state *fixupState, slotAddr uint64) (*types.Bind, error) {
+	info, err := f.bindInfo(state)
+	if err != nil {
+		return nil, err
 	}
-	binds, err := f.GetBindInfo()
-	if err != nil && !errors.Is(err, ErrMachODyldInfoNotFound) {
-		return nil, nil, err
+	entries := entriesAt(&info.bySlot, info.binds, bindSlot, slotAddr)
+	if len(entries) == 0 {
+		return nil, nil
 	}
-	return rebases, binds, nil
+	return &info.binds[entries[0].position], nil
 }
+
+func bindSlot(bind *types.Bind) uint64 { return bind.Start + bind.SegOffset }
 
 func (f *File) normalizeDyldInfoPointer(value uint64) uint64 {
 	if value == 0 {
@@ -1709,100 +1804,89 @@ func (f *File) usesDyldInfoOnlyFixups() bool {
 	return f.HasDyldInfoOnly() && !f.HasDyldChainedFixups()
 }
 
-func (f *File) decodeDyldInfoPointer(value uint64) (uint64, bool) {
+func (f *File) decodeDyldInfoPointer(state *fixupState, value uint64) (uint64, bool) {
 	if value == 0 || !f.usesDyldInfoOnlyFixups() {
 		return 0, false
 	}
 
-	if err := f.buildDyldInfoFixupsCache(); err != nil {
-		return 0, false
-	}
-	if _, ok := f.dyldInfoRebaseValues[value]; !ok {
+	if _, ok := f.rebaseTargets(state).values[value]; !ok {
 		return 0, false
 	}
 	return f.normalizeDyldInfoPointer(value), true
 }
 
-func (f *File) decodeDyldInfoPointerAtAddress(address, raw uint64) (uint64, bool) {
+func (f *File) decodeDyldInfoPointerAtAddress(
+	state *fixupState, address, raw uint64,
+) (uint64, bool) {
 	if !f.usesDyldInfoOnlyFixups() {
 		return 0, false
 	}
 
-	if err := f.buildDyldInfoFixupsCache(); err != nil {
-		return 0, false
-	}
-
-	if resolved, ok := f.dyldInfoRebaseTargets[address]; ok {
+	if resolved, ok := f.rebaseTargets(state).bySlot[address]; ok {
 		return resolved, true
 	}
 
-	if bind, ok := f.dyldInfoBindsByAddr[address]; ok {
+	if bind, err := f.dyldInfoBind(state, address); err == nil && bind != nil {
 		ordinal := f.dyldInfoBindOrdinal(bind.Dylib)
-		return f.resolveBindTarget(ordinal, bind.Name, bind.Addend, raw), true
+		return f.resolveBindTarget(state, ordinal, bind.Name, bind.Addend, raw), true
 	}
 
 	return 0, false
 }
 
-func (f *File) resolveSlotPointer(slotAddr, rawPtr uint64) uint64 {
-	if f.customPointerConverter || f.vma.IsContentRebased {
-		return f.vma.Convert(rawPtr)
+func (f *File) resolveSlotPointer(state *fixupState, slotAddr, rawPtr uint64) uint64 {
+	if !f.customPointerConverter && !f.vma.IsContentRebased {
+		if resolved, ok := f.decodeDyldInfoPointerAtAddress(state, slotAddr, rawPtr); ok {
+			return resolved
+		}
 	}
-	if resolved, ok := f.decodeChainedPointer(rawPtr); ok {
-		return resolved
-	}
-	if resolved, ok := f.decodeDyldInfoPointerAtAddress(slotAddr, rawPtr); ok {
-		return resolved
-	}
-	return f.vma.Convert(rawPtr)
+	return f.slidePointer(state, rawPtr)
 }
 
 func (f *File) bindInfoAt(
-	slotAddr, rawPtr uint64,
+	state *fixupState, slotAddr, rawPtr uint64,
 ) (name string, ordinal int, addend int64, err error) {
-	if !f.HasFixups() {
-		return "", 0, 0, ErrMachONoBindInfo
-	}
 	if f.HasDyldChainedFixups() {
-		return f.chainedBindInfo(rawPtr)
+		return f.chainedBindInfo(state, rawPtr)
 	}
 	if f.HasDyldInfoOnly() {
-		return f.dyldInfoBindAt(slotAddr)
+		return f.dyldInfoBindAt(state, slotAddr)
 	}
 	return "", 0, 0, ErrMachONoBindInfo
 }
 
-func (f *File) chainedBindInfo(rawPtr uint64) (string, int, int64, error) {
-	if f.dcf == nil {
-		var err error
-		f.dcf, err = f.DyldChainedFixups()
-		if err != nil {
-			return "", 0, 0, fmt.Errorf("failed to parse dyld chained fixups: %v", err)
-		}
+func (f *File) chainedBindInfo(
+	state *fixupState, rawPtr uint64,
+) (string, int, int64, error) {
+	dcf, err := f.chainedFixups(state)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("failed to parse dyld chained fixups: %v", err)
 	}
-	if len(f.dcf.Imports) == 0 {
-		return "", 0, 0, fmt.Errorf("MachO does not contain dyld chained fixups imports")
+	if len(dcf.Imports) == 0 {
+		return "", 0, 0, errNoImports
 	}
-	bind, addend, ok := f.dcf.IsBind(rawPtr)
+	bind, addend, ok := dcf.IsBind(rawPtr)
 	if !ok {
-		return "", 0, 0, fmt.Errorf("pointer %#x is not a bind", rawPtr)
+		return "", 0, 0, fmt.Errorf("pointer %#x %w", rawPtr, errNotBind)
 	}
 	return bind.Name, bind.LibOrdinal(), addend, nil
 }
 
-func (f *File) dyldInfoBindAt(slotAddr uint64) (string, int, int64, error) {
-	if err := f.buildDyldInfoFixupsCache(); err != nil {
+func (f *File) dyldInfoBindAt(
+	state *fixupState, slotAddr uint64,
+) (string, int, int64, error) {
+	bind, err := f.dyldInfoBind(state, slotAddr)
+	if err != nil {
 		return "", 0, 0, fmt.Errorf("failed to parse LC_DYLD_INFO_ONLY bind info: %v", err)
 	}
-	bind, ok := f.dyldInfoBindsByAddr[slotAddr]
-	if !ok {
-		return "", 0, 0, fmt.Errorf("pointer %#x is not a bind", slotAddr)
+	if bind == nil {
+		return "", 0, 0, fmt.Errorf("pointer %#x %w", slotAddr, errNotBind)
 	}
 	return bind.Name, f.dyldInfoBindOrdinal(bind.Dylib), bind.Addend, nil
 }
 
-func (f *File) bindNameAt(slotAddr, rawPtr uint64) (string, error) {
-	name, _, _, err := f.bindInfoAt(slotAddr, rawPtr)
+func (f *File) bindNameAt(state *fixupState, slotAddr, rawPtr uint64) (string, error) {
+	name, _, _, err := f.bindInfoAt(state, slotAddr, rawPtr)
 	return name, err
 }
 
@@ -1811,29 +1895,32 @@ func (f *File) bindNameAt(slotAddr, rawPtr uint64) (string, error) {
 // Do not pass a source-slot address or an already converted result.
 // Use GetSlidPointerAtAddress when the source slot is available, especially for mixed formats.
 func (f *File) SlidePointer(ptr uint64) uint64 {
+	return f.slidePointer(f.fixupState(), ptr)
+}
+
+func (f *File) slidePointer(state *fixupState, ptr uint64) uint64 {
 	if f.customPointerConverter || f.vma.IsContentRebased {
 		return f.vma.Convert(ptr)
 	}
-	if resolved, ok := f.decodeChainedPointer(ptr); ok {
-		return resolved
-	}
-	if resolved, ok := f.decodeDyldInfoPointer(ptr); ok {
-		return resolved
-	}
-	return f.vma.Convert(ptr)
+	return f.decodePointer(state, ptr)
 }
 
+// convertToVMAddr is the default converter.
 func (f *File) convertToVMAddr(value uint64) uint64 {
+	return f.decodePointer(f.fixupState(), value)
+}
+
+func (f *File) decodePointer(state *fixupState, value uint64) uint64 {
 	if value == 0 {
 		return 0
 	}
 	if f.vma.IsContentRebased {
 		return value - uint64(f.vma.Slide)
 	}
-	if resolved, ok := f.decodeChainedPointer(value); ok {
+	if resolved, ok := f.decodeChainedPointer(state, value); ok {
 		return resolved
 	}
-	if resolved, ok := f.decodeDyldInfoPointer(value); ok {
+	if resolved, ok := f.decodeDyldInfoPointer(state, value); ok {
 		return resolved
 	} else if f.isArm64e() {
 		// TODO: fix this dumb hack for SUPPORT_OLD_ARM64E_FORMAT
@@ -1843,7 +1930,7 @@ func (f *File) convertToVMAddr(value uint64) uint64 {
 		if target, ok := dcf.IsRebase(value, f.GetBaseAddress()); ok {
 			return target + f.preferredLoadAddress()
 		} else if bind, addend, ok := dcf.IsBind(value); ok {
-			return f.resolveBindTarget(bind.LibOrdinal(), bind.Name, addend, value)
+			return f.resolveBindTarget(state, bind.LibOrdinal(), bind.Name, addend, value)
 		}
 	}
 	return value
@@ -1851,36 +1938,21 @@ func (f *File) convertToVMAddr(value uint64) uint64 {
 
 // GetBindName returns the import name for a given dyld chained pointer
 func (f *File) GetBindName(pointer uint64) (string, error) {
-	if f.HasFixups() {
-		if f.HasDyldChainedFixups() {
-			if f.dcf == nil {
-				var err error
-				f.dcf, err = f.DyldChainedFixups()
-				if err != nil {
-					return "", fmt.Errorf("failed to parse dyld chained fixups: %v", err)
-				}
-			}
-			if len(f.dcf.Imports) > 0 {
-				if bind, _, ok := f.dcf.IsBind(pointer); ok {
-					return bind.Name, nil
-				}
-				return "", fmt.Errorf("pointer %#x is not a bind", pointer)
-			}
-			return "", fmt.Errorf("MachO does not contain dyld chained fixups importts")
-		} else if f.HasDyldInfoOnly() {
-			binds, err := f.GetBindInfo()
-			if err != nil {
-				return "", fmt.Errorf("failed to parse LC_DYLD_INFO_ONLY bind info: %v", err)
-			}
-			for _, bind := range binds {
-				if (bind.Start + bind.SegOffset) == pointer {
-					return bind.Name, nil
-				}
-			}
-			return "", fmt.Errorf("pointer %#x is not a bind", pointer)
+	return f.bindName(f.fixupState(), pointer)
+}
+
+func (f *File) bindName(state *fixupState, pointer uint64) (string, error) {
+	info := state.binds.Load()
+	if info == nil || !info.exposed.Load() || !f.usesDyldInfoOnlyFixups() {
+		return f.bindNameAt(state, pointer, pointer)
+	}
+	// The index can miss a bind that the caller of GetBindInfo moved.
+	for i := range info.binds {
+		if bindSlot(&info.binds[i]) == pointer {
+			return info.binds[i].Name, nil
 		}
 	}
-	return "", ErrMachONoBindInfo
+	return "", fmt.Errorf("pointer %#x %w", pointer, errNotBind)
 }
 
 // GetCString returns a c-string at a given virtual address in the MachO
@@ -2632,7 +2704,8 @@ func (f *File) resolveFunctionVariantSymbolsIfParsed(fv *FunctionVariants) {
 	if fv == nil || fv.Data == nil || len(fv.Data.Tables) == 0 {
 		return
 	}
-	if f.Symtab == nil && f.exp == nil {
+	exports := f.parsedExports()
+	if f.Symtab == nil && exports == nil {
 		return
 	}
 
@@ -2645,11 +2718,9 @@ func (f *File) resolveFunctionVariantSymbolsIfParsed(fv *FunctionVariants) {
 			}
 		}
 	}
-	if f.exp != nil {
-		for _, exp := range f.exp {
-			if _, ok := addrToName[exp.Address]; !ok {
-				addrToName[exp.Address] = exp.Name
-			}
+	for _, exp := range exports {
+		if _, ok := addrToName[exp.Address]; !ok {
+			addrToName[exp.Address] = exp.Name
 		}
 	}
 
@@ -2880,41 +2951,29 @@ func (f *File) DyldExportsTrie() *DyldExportsTrie {
 	return nil
 }
 
-func (f *File) loadDyldExportsTrieData(dxt *DyldExportsTrie) ([]byte, error) {
-	f.exptrieMu.RLock()
-	data := f.exptrieData
-	f.exptrieMu.RUnlock()
-	if data != nil {
-		return data, nil
-	}
-	f.exptrieMu.Lock()
-	defer f.exptrieMu.Unlock()
-	if f.exptrieData != nil {
-		return f.exptrieData, nil
-	}
-	data, err := f.readExportsTrie(dxt)
-	if err != nil {
-		return nil, err
-	}
-	f.exptrieData = data
-	return data, nil
+func (f *File) loadDyldExportsTrieData(
+	state *fixupState, dxt *DyldExportsTrie,
+) ([]byte, error) {
+	return f.cachedExportTrie(&state.exports, func() ([]byte, error) {
+		return f.readExportsTrie(dxt)
+	})
 }
 
 // GetDyldExport returns the export of a symbol in the dyld export trie
 func (f *File) GetDyldExport(symbol string) (*trie.TrieExport, error) {
+	return f.readDyldExport(f.fixupState(), symbol)
+}
+
+func (f *File) readDyldExport(state *fixupState, symbol string) (*trie.TrieExport, error) {
 	dxt := f.DyldExportsTrie()
 	if dxt == nil {
 		return nil, fmt.Errorf("macho does not contain LC_DYLD_EXPORTS_TRIE")
 	}
-	data, err := f.loadDyldExportsTrieData(dxt)
+	data, err := f.loadDyldExportsTrieData(state, dxt)
 	if err != nil {
 		return nil, err
 	}
-	r := bytes.NewReader(data)
-	if _, err := trie.WalkTrie(r, symbol); err != nil {
-		return nil, err
-	}
-	return trie.ReadExport(r, symbol, f.preferredLoadAddress())
+	return f.findTrieExport(data, symbol)
 }
 
 func (f *File) readExportsTrie(dxt *DyldExportsTrie) ([]byte, error) {
@@ -2935,9 +2994,18 @@ func (f *File) DyldExports() ([]trie.TrieExport, error) {
 	return exports, err
 }
 
+// parsedExports returns the exports if loadExports has parsed them, or nil.
+func (f *File) parsedExports() []trie.TrieExport {
+	f.fixupsMu.Lock()
+	defer f.fixupsMu.Unlock()
+	return f.exp
+}
+
 // loadExports is DyldExports for callers that keep the exports private and
 // unchanged.
 func (f *File) loadExports() ([]trie.TrieExport, error) {
+	f.fixupsMu.Lock()
+	defer f.fixupsMu.Unlock()
 	if f.exp != nil {
 		return f.exp, nil
 	}
@@ -2949,11 +3017,12 @@ func (f *File) loadExports() ([]trie.TrieExport, error) {
 		if err != nil {
 			return nil, err
 		}
-		f.exp, err = trie.ParseTrieExports(bytes.NewReader(data), f.GetBaseAddress())
+		exports, err := trie.ParseTrieExports(bytes.NewReader(data), f.GetBaseAddress())
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse %s: %v", types.LC_DYLD_EXPORTS_TRIE, err)
 		}
-		return f.exp, nil
+		f.exp = exports
+		return exports, nil
 	}
 
 	return nil, fmt.Errorf("macho does not contain LC_DYLD_EXPORTS_TRIE")
@@ -2983,21 +3052,23 @@ func (f *File) HasDyldInfoOnly() bool {
 
 // DyldChainedFixups returns the dyld chained fixups.
 func (f *File) DyldChainedFixups() (*fixupchains.DyldChainedFixups, error) {
-	if f.dcf != nil { // is cached
-		return f.dcf, nil
-	}
+	return f.chainedFixups(f.fixupState())
+}
 
-	for _, l := range f.Loads {
-		if dcfLC, ok := l.(*DyldChainedFixups); ok {
-			dcf, err := f.parseDyldChainedFixups(dcfLC)
-			if err != nil {
-				return nil, err
+func (f *File) chainedFixups(state *fixupState) (*fixupchains.DyldChainedFixups, error) {
+	return buildOnce(f, &state.chained, func() (*fixupchains.DyldChainedFixups, error) {
+		for _, l := range f.Loads {
+			if cmd, ok := l.(*DyldChainedFixups); ok {
+				dcf, err := f.parseDyldChainedFixups(cmd)
+				// A reset since then cleared the format for the next parse to set.
+				if err == nil && len(dcf.Starts) > 0 && state == f.fixups.Load() {
+					f.vma.ChainedPointerFormat = uint16(dcf.Starts[0].PointerFormat)
+				}
+				return dcf, err
 			}
-			f.dcf = dcf // cache
-			return dcf, nil
 		}
-	}
-	return nil, fmt.Errorf("macho does not contain LC_DYLD_CHAINED_FIXUPS")
+		return nil, fmt.Errorf("macho does not contain LC_DYLD_CHAINED_FIXUPS")
+	})
 }
 
 func (f *File) parseDyldChainedFixups(
@@ -3021,9 +3092,6 @@ func (f *File) parseDyldChainedFixups(
 	}
 	if err := dcf.EnsureImports(); err != nil {
 		return nil, fmt.Errorf("failed to parse dyld chained fixup imports: %v", err)
-	}
-	if len(dcf.Starts) > 0 {
-		f.vma.ChainedPointerFormat = uint16(dcf.Starts[0].PointerFormat)
 	}
 	return dcf, nil
 }
@@ -3347,15 +3415,27 @@ func dwarfSectionData(s *types.Section) ([]byte, error) {
 // GetBindInfo returns the binds of LC_DYLD_INFO(_ONLY). The result, or the
 // error if the bind info is malformed, is kept until ResetFixupsCache.
 func (f *File) GetBindInfo() (types.Binds, error) {
-	if f.binds != nil || f.bindsErr != nil {
-		return f.binds, f.bindsErr
+	info, err := f.bindInfo(f.fixupState())
+	if err != nil {
+		return nil, err
 	}
-	dinfo := f.anyDyldInfo()
-	if dinfo == nil {
-		return nil, ErrMachODyldInfoNotFound
+	info.exposed.Store(true)
+	return info.binds, nil
+}
+
+func (f *File) bindInfo(state *fixupState) (*bindInfo, error) {
+	info, err := buildOnce(f, &state.binds, func() (*bindInfo, error) {
+		dinfo := f.anyDyldInfo()
+		if dinfo == nil {
+			return nil, ErrMachODyldInfoNotFound
+		}
+		binds, err := f.readBindInfo(dinfo)
+		return &bindInfo{binds: binds, err: err}, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	f.binds, f.bindsErr = f.readBindInfo(dinfo)
-	return f.binds, f.bindsErr
+	return info, info.err
 }
 
 // anyDyldInfo returns LC_DYLD_INFO or else LC_DYLD_INFO_ONLY, or nil if
@@ -3398,33 +3478,36 @@ func (f *File) readBindInfo(dinfo *DyldInfo) (types.Binds, error) {
 	return binds, nil
 }
 
+// GetRebaseInfo returns the rebases of LC_DYLD_INFO(_ONLY). The result, or the
+// error if the rebase info is malformed, is kept until ResetFixupsCache.
 func (f *File) GetRebaseInfo() ([]types.Rebase, error) {
-	if f.rebasesDone {
-		return f.rebases, nil
-	}
-	dinfo := f.anyDyldInfo()
-	if dinfo == nil {
-		return nil, ErrMachODyldInfoNotFound
-	}
+	return f.rebaseInfo(f.fixupState())
+}
 
+func (f *File) rebaseInfo(state *fixupState) ([]types.Rebase, error) {
+	info, err := buildOnce(f, &state.rebases, func() (*rebaseInfo, error) {
+		dinfo := f.anyDyldInfo()
+		if dinfo == nil {
+			return nil, ErrMachODyldInfoNotFound
+		}
+		rebases, err := f.readRebaseInfo(dinfo)
+		return &rebaseInfo{rebases: rebases, err: err}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return info.rebases, info.err
+}
+
+func (f *File) readRebaseInfo(dinfo *DyldInfo) ([]types.Rebase, error) {
 	if dinfo.RebaseSize == 0 {
-		f.rebasesDone = true
 		return nil, nil
 	}
-
 	dat, err := f.readPayload(uint64(dinfo.RebaseOff), uint64(dinfo.RebaseSize))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read rebase info: %v", err)
 	}
-
-	rebases, err := f.parseRebase(bytes.NewReader(dat))
-	if err != nil {
-		return nil, err
-	}
-
-	f.rebases = rebases
-	f.rebasesDone = true
-	return f.rebases, nil
+	return f.parseRebase(bytes.NewReader(dat))
 }
 
 func (f *File) GetExports() ([]trie.TrieExport, error) {
@@ -3518,9 +3601,8 @@ func (f *File) ImportedLibraries() []string {
 
 // LibraryOrdinalName returns the depancy library oridnal's name
 func (f *File) LibraryOrdinalName(libraryOrdinal int) string {
-	dylibs := f.ImportedLibraries()
-
 	if libraryOrdinal > 0 {
+		dylibs := f.ImportedLibraries()
 		if libraryOrdinal > len(dylibs) {
 			return "ordinal-too-large"
 		}
@@ -3546,8 +3628,7 @@ func (f *File) findDefinedSymtabAddress(symbol string) (uint64, bool) {
 		return 0, false
 	}
 	for _, sym := range f.Symtab.Syms {
-		if sym.Type&types.N_STAB == 0 &&
-			sym.Type&types.N_TYPE != types.N_UNDF &&
+		if !sym.Type.IsDebugSym() && !sym.Type.IsUndefinedSym() &&
 			strings.EqualFold(sym.Name, symbol) {
 			return sym.Value, true
 		}
@@ -3559,8 +3640,8 @@ func (f *File) FindSymbolAddress(symbol string) (uint64, error) {
 	if addr, ok := f.findDefinedSymtabAddress(symbol); ok {
 		return addr, nil
 	}
-	if addr, ok := f.findLocalExportAddress(symbol); ok {
-		return addr, nil
+	if exp, ok := f.findLocalExport(f.fixupState(), symbol); ok {
+		return exp.Address, nil
 	}
 	exports, err := f.GetExports()
 	if err != nil && err != ErrMachODyldInfoNotFound {
@@ -3587,11 +3668,7 @@ func (f *File) FindAddressSymbols(addr uint64) ([]Symbol, error) {
 	if f.Symtab == nil {
 		return nil, &FormatError{0, "missing symbol table", nil}
 	}
-	var syms []Symbol
-	for _, entry := range entriesAt(&f.symbolsByAddr, f.Symtab.Syms,
-		func(s *Symbol) uint64 { return s.Value }, addr) {
-		syms = append(syms, f.Symtab.Syms[entry.position])
-	}
+	syms := f.symtabSymbolsAt(addr)
 	if dxt := f.DyldExportsTrie(); dxt != nil && dxt.Size > 0 {
 		exports, err := f.loadExports()
 		if err != nil {
@@ -3603,6 +3680,18 @@ func (f *File) FindAddressSymbols(addr uint64) ([]Symbol, error) {
 		return syms, nil
 	}
 	return nil, fmt.Errorf("symbol(s) not found in macho symtab for addr %#x", addr)
+}
+
+func (f *File) symtabSymbolsAt(addr uint64) []Symbol {
+	if f.Symtab == nil {
+		return nil
+	}
+	var syms []Symbol
+	for _, entry := range entriesAt(&f.symbolsByAddr, f.Symtab.Syms,
+		func(s *Symbol) uint64 { return s.Value }, addr) {
+		syms = append(syms, f.Symtab.Syms[entry.position])
+	}
+	return syms
 }
 
 // appendExportsAt appends the exports at addr, which must be those of f.

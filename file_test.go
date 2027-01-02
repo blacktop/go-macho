@@ -303,15 +303,16 @@ func newSyntheticDyldInfoOnlyFile(rawPointer uint64, pointerAddr uint64, resolve
 	f.sr = reader
 	f.cr = reader
 
-	f.dyldInfoCacheBuilt = true
-	f.dyldInfoRebaseValues = map[uint64]struct{}{
-		rawPointer: {},
-	}
-	f.dyldInfoRebaseTargets = map[uint64]uint64{
-		pointerAddr: resolvedPointer,
-	}
+	f.fixupState().rebaseTargets.Store(&rebaseTargets{
+		bySlot: map[uint64]uint64{pointerAddr: resolvedPointer},
+		values: map[uint64]struct{}{rawPointer: {}},
+	})
 
 	return f
+}
+
+func setBinds(f *File, binds ...types.Bind) {
+	f.fixupState().binds.Store(&bindInfo{binds: binds})
 }
 
 func TestAddrResolvable(t *testing.T) {
@@ -517,38 +518,28 @@ func TestGetSlidPointerAtAddressDyldInfoOnlyRebase(t *testing.T) {
 	}
 }
 
-func TestBuildDyldInfoFixupsCacheKeepsFirstBindForAddress(t *testing.T) {
+func TestGetBindNameFollowsEditedBinds(t *testing.T) {
 	const addr = uint64(0x100000010)
-
-	mf := newSyntheticDyldInfoOnlyFile(0, addr, 0)
-	mf.dyldInfoCacheBuilt = false
-	mf.rebasesDone = true
-	mf.rebases = nil
-	mf.binds = types.Binds{
-		{
-			Name:      "_first_symbol",
-			Dylib:     "libSystem.B.dylib",
-			Start:     addr,
-			SegOffset: 0,
-		},
-		{
-			Name:      "_second_symbol",
-			Dylib:     "libSystem.B.dylib",
-			Start:     addr,
-			SegOffset: 0,
-		},
+	f := newSyntheticDyldInfoOnlyFile(0, addr, 0)
+	setBinds(f, types.Bind{Name: "_first", Start: addr}, types.Bind{Name: "_second", Start: addr})
+	check := func(addr uint64, want string) {
+		t.Helper()
+		if got, err := f.GetBindName(addr); err != nil || got != want {
+			t.Fatalf("GetBindName(%#x) = (%q, %v), want %q", addr, got, err, want)
+		}
 	}
-
-	if err := mf.buildDyldInfoFixupsCache(); err != nil {
-		t.Fatalf("buildDyldInfoFixupsCache() error = %v", err)
+	check(addr, "_first") // builds the index
+	binds, err := f.GetBindInfo()
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	got, ok := mf.dyldInfoBindsByAddr[addr]
-	if !ok {
-		t.Fatalf("expected bind cache entry for %#x", addr)
-	}
-	if got.Name != "_first_symbol" {
-		t.Fatalf("bind cache chose %q, want %q", got.Name, "_first_symbol")
+	binds[0].SegOffset = 8
+	check(addr+8, "_first")
+	check(addr, "_second")
+	binds[1].SegOffset = 8
+	check(addr+8, "_first")
+	if got, err := f.GetBindName(addr); err == nil {
+		t.Fatalf("GetBindName(%#x) = %q, want an error", addr, got)
 	}
 }
 
@@ -573,14 +564,12 @@ func TestGetSlidPointerAtAddressDyldInfoOnlyUnresolvedSelfBind(t *testing.T) {
 	)
 
 	mf := newSyntheticDyldInfoOnlyFile(raw, addr, raw)
-	mf.dyldInfoRebaseTargets = map[uint64]uint64{}
-	mf.dyldInfoRebaseValues = map[uint64]struct{}{}
-	mf.dyldInfoBindsByAddr = map[uint64]types.Bind{
-		addr: {
-			Name:  "_missing_local_symbol",
-			Dylib: mf.LibraryOrdinalName(types.BIND_SPECIAL_DYLIB_SELF),
-		},
-	}
+	mf.fixupState().rebaseTargets.Store(&rebaseTargets{})
+	setBinds(mf, types.Bind{
+		Start: addr,
+		Name:  "_missing_local_symbol",
+		Dylib: mf.LibraryOrdinalName(types.BIND_SPECIAL_DYLIB_SELF),
+	})
 
 	got, err := mf.GetSlidPointerAtAddress(addr)
 	if err != nil {

@@ -1,7 +1,6 @@
 package objcreader
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -18,7 +17,6 @@ func (f *Reader) GetObjCCategories() ([]objc.Category, error) {
 	if err := f.ensureObjCNonFragileRuntime("GetObjCCategories"); err != nil {
 		return nil, err
 	}
-	ptrSize := f.PointerSize()
 	var categories []objc.Category
 	for _, name := range f.SegmentNames() {
 		if !strings.HasPrefix(name, "__DATA") {
@@ -29,7 +27,7 @@ func (f *Reader) GetObjCCategories() ([]objc.Category, error) {
 			if sec == nil {
 				continue
 			}
-			cats, err := f.readObjCCategorySection(sec, ptrSize)
+			cats, err := f.readObjCCategorySection(sec)
 			if err != nil {
 				return nil, err
 			}
@@ -39,17 +37,14 @@ func (f *Reader) GetObjCCategories() ([]objc.Category, error) {
 	return categories, nil
 }
 
-func (f *Reader) readObjCCategorySection(
-	sec *types.Section, ptrSize uint64,
-) ([]objc.Category, error) {
-	ptrs, err := f.readSectionPointers(sec)
+func (f *Reader) readObjCCategorySection(sec *types.Section) ([]objc.Category, error) {
+	slots, err := f.readSectionPointers(sec)
 	if err != nil {
 		return nil, err
 	}
-	categories := make([]objc.Category, 0, len(ptrs))
-	for idx, ptr := range ptrs {
-		slotAddr := sec.Addr + uint64(idx)*ptrSize
-		category, err := f.readObjCCategory(f.ResolveSlotPointer(slotAddr, ptr))
+	categories := make([]objc.Category, 0, len(slots))
+	for _, slot := range slots {
+		category, err := f.readObjCCategory(f.ResolveSlotPointer(slot.addr, slot.raw))
 		if err != nil {
 			return nil, err
 		}
@@ -58,29 +53,30 @@ func (f *Reader) readObjCCategorySection(
 	return categories, nil
 }
 
+// pointerSlot is a pointer as stored in the image, and the address it is stored at.
+type pointerSlot struct{ addr, raw uint64 }
+
 // readSectionPointers reads a section that holds an array of raw pointers.
-func (f *Reader) readSectionPointers(sec *types.Section) ([]uint64, error) {
+func (f *Reader) readSectionPointers(sec *types.Section) ([]pointerSlot, error) {
 	data, err := f.readSection(sec)
 	if err != nil {
 		return nil, err
 	}
-	ptrSize := f.PointerSize()
-	count := sec.Size / ptrSize
-	ptrs := make([]uint64, count)
-	if ptrSize == 4 {
-		u32s := make([]uint32, count)
-		if err := binary.Read(bytes.NewReader(data), f.ByteOrder(), &u32s); err != nil {
-			return nil, fmt.Errorf("failed to read %s.%s pointers: %v", sec.Seg, sec.Name, err)
-		}
-		for i, v := range u32s {
-			ptrs[i] = uint64(v)
-		}
-		return ptrs, nil
+	size := f.PointerSize()
+	slots := make([]pointerSlot, sec.Size/size)
+	for i := range slots {
+		off := uint64(i) * size
+		slots[i] = pointerSlot{addr: sec.Addr + off, raw: f.rawPointer(data[off : off+size])}
 	}
-	if err := binary.Read(bytes.NewReader(data), f.ByteOrder(), &ptrs); err != nil {
-		return nil, fmt.Errorf("failed to read %s.%s pointers: %v", sec.Seg, sec.Name, err)
+	return slots, nil
+}
+
+// rawPointer decodes a stored pointer of 4 or 8 bytes.
+func (f *Reader) rawPointer(data []byte) uint64 {
+	if len(data) == 4 {
+		return uint64(f.ByteOrder().Uint32(data))
 	}
-	return ptrs, nil
+	return f.ByteOrder().Uint64(data)
 }
 
 func (f *Reader) readObjCCategory(vmaddr uint64) (*objc.Category, error) {
@@ -101,10 +97,11 @@ func (f *Reader) readObjCCategory(vmaddr uint64) (*objc.Category, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read cstring: %v", err)
 	}
-	rawCls := ptr.ClsVMAddr
-	clsSlot := vmaddr + uint64(unsafe.Offsetof(ptr.ClsVMAddr))
-	ptr.ClsVMAddr = f.ResolveSlotPointer(clsSlot, rawCls)
-	category.Class, err = f.objcCategoryClass(clsSlot, rawCls, ptr.ClsVMAddr)
+	cls := pointerSlot{
+		addr: vmaddr + uint64(unsafe.Offsetof(ptr.ClsVMAddr)), raw: ptr.ClsVMAddr,
+	}
+	ptr.ClsVMAddr = f.ResolveSlotPointer(cls.addr, cls.raw)
+	category.Class, err = f.objcCategoryClass(cls, ptr.ClsVMAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -162,60 +159,66 @@ func (f *Reader) readObjCCategoryMethods(category *objc.Category, ptr *objc.Cate
 }
 
 func (f *Reader) isSwiftClassStub(addr uint64) bool {
-	ptrSize := f.PointerSize()
-	if ptrSize != 4 && ptrSize != 8 {
+	isa := make([]byte, f.PointerSize())
+	if err := f.readObjCData(addr, isa); err != nil {
 		return false
 	}
-	var rawBuf [8]byte
-	if err := f.readObjCData(addr, rawBuf[:ptrSize]); err != nil {
-		return false
-	}
-	raw := uint64(f.ByteOrder().Uint32(rawBuf[:4]))
-	if ptrSize == 8 {
-		raw = f.ByteOrder().Uint64(rawBuf[:8])
-	}
+	raw := f.rawPointer(isa)
 	return raw == 1 || f.ResolveSlotPointer(addr, raw) == 1
 }
 
-func (f *Reader) objcCategoryClass(
-	clsSlot, rawCls, classAddr uint64,
-) (*objc.Class, error) {
-	if classAddr == 0 {
-		return f.objcCategoryBind(clsSlot, rawCls, nil)
+func (f *Reader) objcCategoryClass(slot pointerSlot, addr uint64) (*objc.Class, error) {
+	if addr != 0 {
+		if _, cached := f.GetObjC(addr); !cached && f.isSwiftClassStub(addr) {
+			return f.objcStubClass(slot, addr)
+		}
 	}
-	if value, ok := f.GetObjC(classAddr); ok {
-		return value.(*objc.Class), nil
-	}
-	if f.isSwiftClassStub(classAddr) {
-		return &objc.Class{ClassPtr: classAddr, IsSwiftStable: true}, nil
-	}
-	class, err := f.GetObjCClass(classAddr)
+	class, err := f.readClassSlot(slot, addr, f.GetObjCClass)
 	if err == nil {
-		f.PutObjC(classAddr, class)
 		return class, nil
 	}
-	if !f.HasFixups() {
+	if !f.HasFixups() { // nothing names the class
 		return &objc.Class{}, nil
 	}
-	return f.objcCategoryBind(clsSlot, rawCls, err)
+	return nil, fmt.Errorf("failed to read category class at vmaddr %#x (pointer at %#x): %w",
+		addr, slot.addr, err)
 }
 
-func (f *Reader) objcCategoryBind(
-	clsSlot, rawCls uint64, classErr error,
-) (*objc.Class, error) {
-	name, err := f.GetBindNameAt(clsSlot, rawCls)
-	if err == nil {
-		return &objc.Class{Name: trimObjCClassBindPrefix(name)}, nil
+// objcStubClass returns the class that a Swift class stub stands for, or only its
+// name if its Swift metadata does not describe it.
+func (f *Reader) objcStubClass(slot pointerSlot, stub uint64) (*objc.Class, error) {
+	f.objcStubsOnce.Do(func() {
+		_, f.objcStubsErr = f.appendObjCResilientClasses(nil)
+	})
+	if f.objcStubsErr != nil {
+		return nil, fmt.Errorf("failed to read Swift class stub at %#x: %w", stub, f.objcStubsErr)
 	}
-	if f.BindInfoUnavailable(err) {
-		return &objc.Class{}, nil
+	if value, ok := f.GetObjC(stub); ok {
+		return value.(*objc.Class), nil
 	}
-	if classErr == nil {
-		return nil, fmt.Errorf("failed to read super class objc_class_t at vmaddr: %#x; %v",
-			clsSlot, err)
+	name, err := f.objcStubName(slot, stub)
+	if err != nil {
+		return nil, fmt.Errorf("failed to name Swift class stub at %#x: %w", stub, err)
 	}
-	return nil, fmt.Errorf("failed to read super class objc_class_t at vmaddr: %#x; %w",
-		clsSlot, errors.Join(classErr, err))
+	return &objc.Class{
+		Name: trimObjCClassBindPrefix(name), ClassPtr: stub, IsSwiftStable: true,
+	}, nil
+}
+
+// objcStubName returns "" if nothing names the stub.
+func (f *Reader) objcStubName(slot pointerSlot, stub uint64) (string, error) {
+	name, bindErr := f.GetBindNameAt(slot.addr, slot.raw)
+	if bindErr == nil {
+		return name, nil
+	}
+	name, symErr := f.ObjCClassSymbol(stub)
+	if name != "" {
+		return name, nil
+	}
+	if f.BindNameUnavailable(bindErr) { // the pointer is a rebase, which has no name
+		bindErr = nil
+	}
+	return "", errors.Join(bindErr, symErr)
 }
 
 func trimObjCClassBindPrefix(name string) string {
@@ -239,8 +242,8 @@ func (f *Reader) GetObjCNonLazyCategories() ([]objc.Category, error) {
 				if err != nil {
 					return nil, err
 				}
-				for _, ptr := range ptrs {
-					ptr = f.ConvertPointer(ptr)
+				for _, slot := range ptrs {
+					ptr := f.ConvertPointer(slot.raw)
 					if c, ok := f.GetObjC(ptr); ok {
 						cats = append(cats, *c.(*objc.Category))
 					} else {

@@ -38,7 +38,8 @@ type Source interface {
 	GetSlidPointerAtAddress(uint64) (uint64, error)
 	GetBindName(uint64) (string, error)
 	GetBindNameAt(uint64, uint64) (string, error)
-	BindInfoUnavailable(error) bool
+	BindNameUnavailable(error) bool
+	ObjCClassSymbol(uint64) (string, error)
 	HasFixups() bool
 	SwiftSymbolicName(uint64) (string, error)
 	SwiftASCIITypeGuess(uint64) (string, bool)
@@ -56,6 +57,8 @@ type Reader struct {
 	objcHasNonFragileRuntime    bool
 	objcHasFragileRuntime       bool
 	objcSelectorBaseUnavailable bool
+	objcStubsOnce               sync.Once
+	objcStubsErr                error
 }
 
 // New returns a Reader that parses Objective-C metadata from source.
@@ -66,8 +69,6 @@ func New(source Source) *Reader {
 		protocols: make(map[uint64]*objc.Protocol),
 	}
 }
-
-const sizeOfInt64 = 8
 
 var ErrObjcSectionNotFound = errors.New("missing required ObjC section")
 

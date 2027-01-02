@@ -1,7 +1,6 @@
 package objcreader
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 
@@ -28,7 +27,6 @@ func (f *Reader) GetObjCSuperReferences() (map[uint64]*objc.Class, error) {
 
 func (f *Reader) readObjCClassRefs(secName, label string) (map[uint64]*objc.Class, error) {
 	clsRefs := make(map[uint64]*objc.Class)
-	ptrSize := f.PointerSize()
 	for _, s := range f.SegmentNames() {
 		if !strings.HasPrefix(s, "__DATA") {
 			continue
@@ -41,42 +39,19 @@ func (f *Reader) readObjCClassRefs(secName, label string) (map[uint64]*objc.Clas
 		if err != nil {
 			return nil, err
 		}
-		for idx, rawPtr := range classPtrs {
-			slotAddr := sec.Addr + uint64(idx)*ptrSize
-			cls, ok, err := f.readObjCClassRefEntry(slotAddr, rawPtr, label)
+		for _, slot := range classPtrs {
+			cls, err := f.readClassSlot(slot, f.ResolveSlotPointer(slot.addr, slot.raw), f.GetObjCClass)
 			if err != nil {
-				return nil, err
+				if !f.HasFixups() { // nothing names the class
+					continue
+				}
+				return nil, fmt.Errorf("failed to read objc_class_t at %s ptr: %#x; %w",
+					label, slot.raw, err)
 			}
-			if ok {
-				clsRefs[slotAddr] = cls
-			}
+			clsRefs[slot.addr] = cls
 		}
 	}
 	return clsRefs, nil
-}
-
-func (f *Reader) readObjCClassRefEntry(
-	slotAddr, rawPtr uint64, label string,
-) (*objc.Class, bool, error) {
-	addr := f.ResolveSlotPointer(slotAddr, rawPtr)
-	if c, ok := f.GetObjC(addr); ok {
-		return c.(*objc.Class), true, nil
-	}
-	cls, err := f.GetObjCClass(addr)
-	if err == nil {
-		f.PutObjC(addr, cls)
-		return cls, true, nil
-	}
-	if !f.HasFixups() {
-		return nil, false, nil
-	}
-	bindName, bindErr := f.GetBindNameAt(slotAddr, rawPtr)
-	if bindErr != nil {
-		return nil, false, fmt.Errorf(
-			"failed to read objc_class_t at %s ptr: %#x; %w",
-			label, rawPtr, errors.Join(err, bindErr))
-	}
-	return &objc.Class{Name: trimObjCClassBindPrefix(bindName)}, true, nil
 }
 
 // GetObjCProtoReferences maps each protocol-reference slot to its protocol.
@@ -112,17 +87,17 @@ func (f *Reader) readProtoReferences(
 	if err != nil {
 		return err
 	}
-	for idx, ptr := range protoPtrs {
-		addr := f.ConvertPointer(ptr)
+	for _, slot := range protoPtrs {
+		addr := f.ConvertPointer(slot.raw)
 		proto, err := f.getOwnedObjcProtocol(addr, owned)
 		if err != nil {
 			return fmt.Errorf("failed to read protocol_t at ptr: %#x (converted %#x); %w",
-				ptr, addr, err)
+				slot.raw, addr, err)
 		}
 		if proto == nil {
 			return fmt.Errorf("protocol reference at %#x is unavailable", addr)
 		}
-		protRefs[sec.Addr+uint64(idx*sizeOfInt64)] = proto
+		protRefs[slot.addr] = proto
 	}
 	return nil
 }
@@ -143,13 +118,13 @@ func (f *Reader) GetObjCSelectorReferences() (map[uint64]*objc.Selector, error) 
 				if err != nil {
 					return nil, err
 				}
-				for idx, sel := range selPtrs {
-					sel = f.ConvertPointer(sel)
+				for _, slot := range selPtrs {
+					sel := f.ConvertPointer(slot.raw)
 					selName, err := f.GetCString(sel)
 					if err != nil {
 						return nil, fmt.Errorf("failed to read selector name cstring: %v", err)
 					}
-					selRefs[sec.Addr+uint64(idx*sizeOfInt64)] = &objc.Selector{
+					selRefs[slot.addr] = &objc.Selector{
 						VMAddr: sel,
 						Name:   selName,
 					}

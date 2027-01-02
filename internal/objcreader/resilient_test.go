@@ -108,6 +108,24 @@ func TestGetObjCResilientClasses(t *testing.T) {
 	}
 }
 
+// Categories must name a stub's class even when no one has read the classes yet.
+func TestGetObjCCategoriesOnResilientClass(t *testing.T) {
+	f, data := newResilientObjCTestFile(t)
+	copy(data[0x600:], "Extra\x00")
+	writeLETestData(t, data[0x1600:], uint64(0x2700))
+	writeLETestData(t, data[0x1700:], objc.CategoryT{NameVMAddr: 0x1600, ClsVMAddr: 0x2200})
+	f.AddSection(&types.Section{SectionHeader: types.SectionHeader{
+		Seg: "__DATA", Name: "__objc_catlist2", Addr: 0x2600, Size: 8,
+	}})
+	cats, err := f.GetObjCCategories()
+	if err != nil || len(cats) != 1 {
+		t.Fatalf("GetObjCCategories() len=%d err=%v", len(cats), err)
+	}
+	if c := cats[0].Class; c.Name != "_TtC5Child4Leaf" || c.ClassPtr != 0x2200 {
+		t.Fatalf("category class = %+v", c)
+	}
+}
+
 func TestGetObjCResilientClassesInvalid(t *testing.T) {
 	for _, tc := range []struct {
 		name, want string

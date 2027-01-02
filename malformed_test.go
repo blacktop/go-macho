@@ -158,7 +158,7 @@ func TestMalformedBindInfoIsReadOnce(t *testing.T) {
 
 			first := requireNoBinds(t, f)
 			for i := 0; i < 3; i++ {
-				if got, ok := f.decodeDyldInfoPointer(0x1234); ok {
+				if got, ok := f.decodeDyldInfoPointer(f.fixupState(), 0x1234); ok {
 					t.Errorf("pointer was decoded to %#x", got)
 				}
 			}
