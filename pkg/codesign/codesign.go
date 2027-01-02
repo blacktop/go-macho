@@ -50,19 +50,19 @@ func (cs *CodeSignature) MarshalJSON() ([]byte, error) {
 	if len(cs.LaunchConstraintsParent) > 0 {
 		lcpar, err = types.ParseLaunchContraints(cs.LaunchConstraintsParent)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse launch constraints (self): %w", err)
+			return nil, fmt.Errorf("failed to parse launch constraints (parent): %w", err)
 		}
 	}
 	if len(cs.LaunchConstraintsResponsible) > 0 {
 		lcresp, err = types.ParseLaunchContraints(cs.LaunchConstraintsResponsible)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse launch constraints (self): %w", err)
+			return nil, fmt.Errorf("failed to parse launch constraints (responsible): %w", err)
 		}
 	}
 	if len(cs.LibraryConstraints) > 0 {
 		libc, err = types.ParseLaunchContraints(cs.LibraryConstraints)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse launch constraints (self): %w", err)
+			return nil, fmt.Errorf("failed to parse library constraints: %w", err)
 		}
 	}
 	return json.Marshal(&struct {

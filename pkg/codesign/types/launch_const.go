@@ -15,7 +15,11 @@ type LaunchContraints struct {
 }
 
 const typeAppl = "application,tag:16"
-const typeCont = "tag:16"
+
+// maxReqsDepth bounds parseReqs recursion, because Go cannot recover from a stack overflow.
+// The deepest of 81 constraint blobs from the system binaries and /Applications of one Mac
+// (Darwin 27.4.0) nests 4 levels (SSFileCopyReceiver), which leaves 256x headroom.
+const maxReqsDepth = 1024
 
 type contraint struct {
 	Raw asn1.RawContent
@@ -90,6 +94,9 @@ func parseBool(bytes []byte) (ret bool, err error) {
 }
 
 func getValue(val asn1.RawValue) (any, error) {
+	if val.Class != asn1.ClassUniversal {
+		return nil, fmt.Errorf("getValue: unsupported asn1 raw value class %d", val.Class)
+	}
 	switch val.Tag {
 	case asn1.TagBoolean:
 		return parseBool(val.Bytes)
@@ -97,22 +104,25 @@ func getValue(val asn1.RawValue) (any, error) {
 		return parseInt64(val.Bytes)
 	case asn1.TagUTF8String:
 		return string(val.Bytes), nil
+	case asn1.TagOctetString: // for example a cdhash
+		return val.Bytes, nil
 	default:
 		return nil, fmt.Errorf("getValue: unsupported asn1 raw value tag %d (notify author)", val.Tag)
 	}
 }
 
-func parseReqs(data []byte) (req map[string]any, err error) {
+func parseReqs(data []byte, depth int) (req map[string]any, err error) {
+	if depth > maxReqsDepth {
+		return nil, fmt.Errorf(
+			"launch constraint requirements nest %d levels deep, limit is %d", depth, maxReqsDepth,
+		)
+	}
+
 	var prop contraint
 
 	req = make(map[string]any)
 
 	for len(data) > 0 {
-		var peek asn1.RawValue
-		if _, err = asn1.Unmarshal(data, &peek); err != nil {
-			return nil, fmt.Errorf("failed to ASN.1 parse launch contraint property: %v", err)
-		}
-
 		data, err = asn1.Unmarshal(data, &prop)
 		if err != nil {
 			return nil, fmt.Errorf("failed to ASN.1 parse launch contraint property: %v", err)
@@ -120,7 +130,7 @@ func parseReqs(data []byte) (req map[string]any, err error) {
 
 		if prop.Val.IsCompound {
 			if prop.Val.Class == asn1.ClassContextSpecific {
-				req[prop.Key], err = parseReqs(prop.Val.Bytes)
+				req[prop.Key], err = parseReqs(prop.Val.Bytes, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -134,7 +144,7 @@ func parseReqs(data []byte) (req map[string]any, err error) {
 					}
 					req[prop.Key] = make([]any, 0, len(andArray))
 					for _, and := range andArray {
-						r, err := parseReqs(and.FullBytes)
+						r, err := parseReqs(and.FullBytes, depth+1)
 						if err != nil {
 							return nil, err
 						}
@@ -148,7 +158,7 @@ func parseReqs(data []byte) (req map[string]any, err error) {
 					}
 					req[prop.Key] = make([]any, 0, len(orArray))
 					for _, or := range orArray {
-						r, err := parseReqs(or.FullBytes)
+						r, err := parseReqs(or.FullBytes, depth+1)
 						if err != nil {
 							return nil, err
 						}
@@ -200,15 +210,12 @@ func parseReqs(data []byte) (req map[string]any, err error) {
 
 // ParseLaunchContraints parses the launch constraint bytes
 func ParseLaunchContraints(data []byte) (*LaunchContraints, error) {
-	var err error
-
 	lc := &LaunchContraints{
 		Requirements: make(map[string]any),
 	}
 
 	var l launchContraints
-	data, err = asn1.UnmarshalWithParams(data, &l, typeAppl)
-	if err != nil {
+	if _, err := asn1.UnmarshalWithParams(data, &l, typeAppl); err != nil {
 		return nil, fmt.Errorf("failed to ASN.1 parse launch contraint inner data: %v", err)
 	}
 
@@ -217,19 +224,21 @@ func ParseLaunchContraints(data []byte) (*LaunchContraints, error) {
 	for _, field := range l.Fields {
 		switch field.Key {
 		case "ccat":
-			i, err := parseInt64(field.Val.Bytes)
-			if err != nil {
-				return nil, err
+			if _, err := asn1.Unmarshal(field.Val.FullBytes, &lc.CCAT); err != nil {
+				return nil, fmt.Errorf("failed to parse launch constraint field ccat: %w", err)
 			}
-			lc.CCAT = i
 		case "comp":
-			i, err := parseInt64(field.Val.Bytes)
-			if err != nil {
-				return nil, err
+			if _, err := asn1.Unmarshal(field.Val.FullBytes, &lc.COMP); err != nil {
+				return nil, fmt.Errorf("failed to parse launch constraint field comp: %w", err)
 			}
-			lc.COMP = i
 		case "reqs":
-			reqs, err := parseReqs(field.Val.Bytes)
+			if field.Val.Class != asn1.ClassContextSpecific || !field.Val.IsCompound {
+				return nil, fmt.Errorf(
+					"launch constraint field reqs is not a dictionary (asn1 class %d, tag %d)",
+					field.Val.Class, field.Val.Tag,
+				)
+			}
+			reqs, err := parseReqs(field.Val.Bytes, 1)
 			if err != nil {
 				return nil, err
 			}
@@ -237,11 +246,9 @@ func ParseLaunchContraints(data []byte) (*LaunchContraints, error) {
 				lc.Requirements[k] = v
 			}
 		case "vers":
-			i, err := parseInt64(field.Val.Bytes)
-			if err != nil {
-				return nil, err
+			if _, err := asn1.Unmarshal(field.Val.FullBytes, &lc.Version); err != nil {
+				return nil, fmt.Errorf("failed to parse launch constraint field vers: %w", err)
 			}
-			lc.Version = i
 		default:
 			return nil, fmt.Errorf("unsupported launch contraint field %s (notify author)", field.Key)
 		}
