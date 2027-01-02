@@ -57,8 +57,8 @@ func (f *Reader) GetObjCToc() objc.Toc {
 				oInfo.ClassList = sec.Size / f.PointerSize()
 			case "__objc_nlclslist":
 				oInfo.NonLazyClassList = sec.Size / f.PointerSize()
-			case "__objc_catlist":
-				oInfo.CatList = sec.Size / f.PointerSize()
+			case "__objc_catlist", "__objc_catlist2":
+				oInfo.CatList += sec.Size / f.PointerSize()
 			case "__objc_nlcatlist":
 				oInfo.NonLazyCatList = sec.Size / f.PointerSize()
 			case "__objc_protolist":

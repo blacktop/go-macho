@@ -13,31 +13,47 @@ import (
 	"github.com/blacktop/go-macho/types/objc"
 )
 
-// GetObjCCategories returns the Objective-C categories in __objc_catlist.
+// GetObjCCategories returns the Objective-C categories in __objc_catlist and __objc_catlist2.
 func (f *Reader) GetObjCCategories() ([]objc.Category, error) {
 	if err := f.ensureObjCNonFragileRuntime("GetObjCCategories"); err != nil {
 		return nil, err
 	}
+	ptrSize := f.PointerSize()
 	var categories []objc.Category
 	for _, name := range f.SegmentNames() {
 		if !strings.HasPrefix(name, "__DATA") {
 			continue
 		}
-		sec := f.Section(name, "__objc_catlist")
-		if sec == nil {
-			continue
-		}
-		ptrs, err := f.readSectionPointers(sec)
-		if err != nil {
-			return nil, err
-		}
-		for _, ptr := range ptrs {
-			category, err := f.readObjCCategory(f.ConvertPointer(ptr))
+		for _, secName := range []string{"__objc_catlist", "__objc_catlist2"} {
+			sec := f.Section(name, secName)
+			if sec == nil {
+				continue
+			}
+			cats, err := f.readObjCCategorySection(sec, ptrSize)
 			if err != nil {
 				return nil, err
 			}
-			categories = append(categories, *category)
+			categories = append(categories, cats...)
 		}
+	}
+	return categories, nil
+}
+
+func (f *Reader) readObjCCategorySection(
+	sec *types.Section, ptrSize uint64,
+) ([]objc.Category, error) {
+	ptrs, err := f.readSectionPointers(sec)
+	if err != nil {
+		return nil, err
+	}
+	categories := make([]objc.Category, 0, len(ptrs))
+	for idx, ptr := range ptrs {
+		slotAddr := sec.Addr + uint64(idx)*ptrSize
+		category, err := f.readObjCCategory(f.ResolveSlotPointer(slotAddr, ptr))
+		if err != nil {
+			return nil, err
+		}
+		categories = append(categories, *category)
 	}
 	return categories, nil
 }
@@ -48,7 +64,19 @@ func (f *Reader) readSectionPointers(sec *types.Section) ([]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
-	ptrs := make([]uint64, sec.Size/f.PointerSize())
+	ptrSize := f.PointerSize()
+	count := sec.Size / ptrSize
+	ptrs := make([]uint64, count)
+	if ptrSize == 4 {
+		u32s := make([]uint32, count)
+		if err := binary.Read(bytes.NewReader(data), f.ByteOrder(), &u32s); err != nil {
+			return nil, fmt.Errorf("failed to read %s.%s pointers: %v", sec.Seg, sec.Name, err)
+		}
+		for i, v := range u32s {
+			ptrs[i] = uint64(v)
+		}
+		return ptrs, nil
+	}
 	if err := binary.Read(bytes.NewReader(data), f.ByteOrder(), &ptrs); err != nil {
 		return nil, fmt.Errorf("failed to read %s.%s pointers: %v", sec.Seg, sec.Name, err)
 	}
@@ -73,11 +101,10 @@ func (f *Reader) readObjCCategory(vmaddr uint64) (*objc.Category, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read cstring: %v", err)
 	}
-	hasClass := ptr.ClsVMAddr != 0
-	if hasClass {
-		ptr.ClsVMAddr = f.ConvertPointer(ptr.ClsVMAddr)
-	}
-	category.Class, err = f.objcCategoryClass(vmaddr, ptr.ClsVMAddr, hasClass)
+	rawCls := ptr.ClsVMAddr
+	clsSlot := vmaddr + uint64(unsafe.Offsetof(ptr.ClsVMAddr))
+	ptr.ClsVMAddr = f.ResolveSlotPointer(clsSlot, rawCls)
+	category.Class, err = f.objcCategoryClass(clsSlot, rawCls, ptr.ClsVMAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -134,15 +161,33 @@ func (f *Reader) readObjCCategoryMethods(category *objc.Category, ptr *objc.Cate
 	return nil
 }
 
+func (f *Reader) isSwiftClassStub(addr uint64) bool {
+	ptrSize := f.PointerSize()
+	if ptrSize != 4 && ptrSize != 8 {
+		return false
+	}
+	var rawBuf [8]byte
+	if err := f.readObjCData(addr, rawBuf[:ptrSize]); err != nil {
+		return false
+	}
+	raw := uint64(f.ByteOrder().Uint32(rawBuf[:4]))
+	if ptrSize == 8 {
+		raw = f.ByteOrder().Uint64(rawBuf[:8])
+	}
+	return raw == 1 || f.ResolveSlotPointer(addr, raw) == 1
+}
+
 func (f *Reader) objcCategoryClass(
-	categoryAddr, classAddr uint64, hasClass bool,
+	clsSlot, rawCls, classAddr uint64,
 ) (*objc.Class, error) {
-	if !hasClass {
-		var ptr objc.CategoryT
-		return f.objcCategoryBind(categoryAddr+uint64(unsafe.Offsetof(ptr.ClsVMAddr)), nil)
+	if classAddr == 0 {
+		return f.objcCategoryBind(clsSlot, rawCls, nil)
 	}
 	if value, ok := f.GetObjC(classAddr); ok {
 		return value.(*objc.Class), nil
+	}
+	if f.isSwiftClassStub(classAddr) {
+		return &objc.Class{ClassPtr: classAddr, IsSwiftStable: true}, nil
 	}
 	class, err := f.GetObjCClass(classAddr)
 	if err == nil {
@@ -152,23 +197,30 @@ func (f *Reader) objcCategoryClass(
 	if !f.HasFixups() {
 		return &objc.Class{}, nil
 	}
-	return f.objcCategoryBind(classAddr, err)
+	return f.objcCategoryBind(clsSlot, rawCls, err)
 }
 
-func (f *Reader) objcCategoryBind(addr uint64, classErr error) (*objc.Class, error) {
-	name, err := f.GetBindName(addr)
+func (f *Reader) objcCategoryBind(
+	clsSlot, rawCls uint64, classErr error,
+) (*objc.Class, error) {
+	name, err := f.GetBindNameAt(clsSlot, rawCls)
 	if err == nil {
-		return &objc.Class{Name: strings.TrimPrefix(name, "_OBJC_CLASS_$_")}, nil
+		return &objc.Class{Name: trimObjCClassBindPrefix(name)}, nil
 	}
 	if f.BindInfoUnavailable(err) {
 		return &objc.Class{}, nil
 	}
 	if classErr == nil {
 		return nil, fmt.Errorf("failed to read super class objc_class_t at vmaddr: %#x; %v",
-			addr, err)
+			clsSlot, err)
 	}
 	return nil, fmt.Errorf("failed to read super class objc_class_t at vmaddr: %#x; %w",
-		addr, errors.Join(classErr, err))
+		clsSlot, errors.Join(classErr, err))
+}
+
+func trimObjCClassBindPrefix(name string) string {
+	name = strings.TrimPrefix(name, "_OBJC_CLASS_$_")
+	return strings.TrimPrefix(name, "_OBJC_METACLASS_$_")
 }
 
 // GetObjCNonLazyCategories returns an array of Objective-C classes that implement +load

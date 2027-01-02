@@ -46,44 +46,52 @@ func (f *Reader) GetObjCClasses() ([]objc.Class, error) {
 
 	var classes []objc.Class
 
+	ptrSize := f.PointerSize()
 	for _, s := range f.SegmentNames() {
-		if strings.HasPrefix(s, "__DATA") {
-			if sec := f.Section(s, "__objc_classlist"); sec != nil { // An array of pointers to ObjC classes
-				ptrs, err := f.readSectionPointers(sec)
-				if err != nil {
-					return nil, err
-				}
-				for _, ptr := range ptrs {
-					addr := f.ConvertPointer(ptr)
-					if c, ok := f.GetObjC(addr); ok {
-						classes = append(classes, *c.(*objc.Class))
-					} else {
-						class, err := f.GetObjCClass2(addr)
-						if err != nil {
-							if f.HasFixups() {
-								bindName, bindErr := f.GetBindName(ptr)
-								if bindErr == nil {
-									class = &objc.Class{Name: strings.TrimPrefix(bindName, "_OBJC_CLASS_$_")}
-								} else {
-									return nil, fmt.Errorf(
-										"failed to read objc_class_t at vmaddr %#x: %w",
-										ptr, errors.Join(err, bindErr))
-								}
-							} else {
-								return nil, fmt.Errorf("failed to read objc_class_t at vmaddr %#x: %v", ptr, err)
-							}
-						}
-						classes = append(classes, *class)
-						if err == nil {
-							f.PutObjC(addr, class)
-						}
-					}
-				}
+		if !strings.HasPrefix(s, "__DATA") {
+			continue
+		}
+		sec := f.Section(s, "__objc_classlist") // An array of pointers to ObjC classes
+		if sec == nil {
+			continue
+		}
+		ptrs, err := f.readSectionPointers(sec)
+		if err != nil {
+			return nil, err
+		}
+		for idx, ptr := range ptrs {
+			slotAddr := sec.Addr + uint64(idx)*ptrSize
+			class, err := f.readClassListEntry(slotAddr, ptr)
+			if err != nil {
+				return nil, err
 			}
+			classes = append(classes, *class)
 		}
 	}
 
 	return f.appendObjCResilientClasses(classes)
+}
+
+func (f *Reader) readClassListEntry(slotAddr, rawPtr uint64) (*objc.Class, error) {
+	addr := f.ResolveSlotPointer(slotAddr, rawPtr)
+	if c, ok := f.GetObjC(addr); ok {
+		return c.(*objc.Class), nil
+	}
+	class, err := f.GetObjCClass2(addr)
+	if err == nil {
+		f.PutObjC(addr, class)
+		return class, nil
+	}
+	if !f.HasFixups() {
+		return nil, fmt.Errorf("failed to read objc_class_t at vmaddr %#x: %v", rawPtr, err)
+	}
+	bindName, bindErr := f.GetBindNameAt(slotAddr, rawPtr)
+	if bindErr != nil {
+		return nil, fmt.Errorf(
+			"failed to read objc_class_t at vmaddr %#x: %w",
+			rawPtr, errors.Join(err, bindErr))
+	}
+	return &objc.Class{Name: trimObjCClassBindPrefix(bindName)}, nil
 }
 
 // GetObjCNonLazyClasses returns an array of Objective-C classes that implement +load

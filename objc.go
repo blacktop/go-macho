@@ -91,7 +91,7 @@ func (f *File) GetObjCClass2(vmaddr uint64) (*objc.Class, error) {
 	return f.objcReader().GetObjCClass2(vmaddr)
 }
 
-// GetObjCCategories returns an array of Objective-C categories by parsing the __objc_catlist data
+// GetObjCCategories returns Objective-C categories from __objc_catlist and __objc_catlist2.
 func (f *File) GetObjCCategories() ([]objc.Category, error) {
 	return f.objcReader().GetObjCCategories()
 }
@@ -200,7 +200,13 @@ func (s objcSource) PointerSize() uint64 { return s.pointerSize() }
 func (s objcSource) RelativeSelectorBase() uint64 {
 	return s.sharedCacheRelativeSelectorBaseVMAddress
 }
-func (s objcSource) ConvertPointer(value uint64) uint64     { return s.vma.Convert(value) }
+func (s objcSource) ConvertPointer(value uint64) uint64 { return s.vma.Convert(value) }
+func (s objcSource) ResolveSlotPointer(slotAddr, rawPtr uint64) uint64 {
+	return s.resolveSlotPointer(slotAddr, rawPtr)
+}
+func (s objcSource) GetBindNameAt(slotAddr, rawPtr uint64) (string, error) {
+	return s.bindNameAt(slotAddr, rawPtr)
+}
 func (s objcSource) CheckFileData(addr, size uint64) error  { return s.checkFileData(addr, size) }
 func (s objcSource) HasFileData(addr, size uint64) bool     { return s.hasFileData(addr, size) }
 func (s objcSource) HasZeroFillData(addr, size uint64) bool { return s.hasZeroFillData(addr, size) }

@@ -25,6 +25,7 @@ type Source interface {
 	PointerSize() uint64
 	RelativeSelectorBase() uint64
 	ConvertPointer(uint64) uint64
+	ResolveSlotPointer(uint64, uint64) uint64
 	GetOffset(uint64) (uint64, error)
 	CheckFileData(uint64, uint64) error
 	HasFileData(uint64, uint64) bool
@@ -36,6 +37,7 @@ type Source interface {
 	GetPointerAtAddress(uint64) (uint64, error)
 	GetSlidPointerAtAddress(uint64) (uint64, error)
 	GetBindName(uint64) (string, error)
+	GetBindNameAt(uint64, uint64) (string, error)
 	BindInfoUnavailable(error) bool
 	HasFixups() bool
 	SwiftSymbolicName(uint64) (string, error)

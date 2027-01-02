@@ -14,44 +14,7 @@ func (f *Reader) GetObjCClassReferences() (map[uint64]*objc.Class, error) {
 	if err := f.ensureObjCNonFragileRuntime("GetObjCClassReferences"); err != nil {
 		return nil, err
 	}
-
-	clsRefs := make(map[uint64]*objc.Class)
-
-	for _, s := range f.SegmentNames() {
-		if strings.HasPrefix(s, "__DATA") {
-			if sec := f.Section(s, "__objc_classrefs"); sec != nil { // External references to other classes
-				classPtrs, err := f.readSectionPointers(sec)
-				if err != nil {
-					return nil, err
-				}
-				for idx, ptr := range classPtrs {
-					ptr = f.ConvertPointer(ptr)
-					if c, ok := f.GetObjC(ptr); ok {
-						clsRefs[sec.Addr+uint64(idx*sizeOfInt64)] = c.(*objc.Class)
-					} else {
-						if cls, err := f.GetObjCClass(ptr); err != nil {
-							if f.HasFixups() {
-								if bindName, bindErr := f.GetBindName(ptr); bindErr == nil {
-									clsRefs[sec.Addr+uint64(idx*sizeOfInt64)] = &objc.Class{
-										Name: strings.TrimPrefix(bindName, "_OBJC_CLASS_$_"),
-									}
-								} else {
-									return nil, fmt.Errorf(
-										"failed to read objc_class_t at classref ptr: %#x; %w",
-										ptr, errors.Join(err, bindErr))
-								}
-							}
-						} else {
-							clsRefs[sec.Addr+uint64(idx*sizeOfInt64)] = cls
-							f.PutObjC(ptr, cls)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	return clsRefs, nil
+	return f.readObjCClassRefs("__objc_classrefs", "classref")
 }
 
 // GetObjCSuperReferences returns a map of super classes to their section data virtual memory
@@ -60,43 +23,60 @@ func (f *Reader) GetObjCSuperReferences() (map[uint64]*objc.Class, error) {
 	if err := f.ensureObjCNonFragileRuntime("GetObjCSuperReferences"); err != nil {
 		return nil, err
 	}
+	return f.readObjCClassRefs("__objc_superrefs", "superref")
+}
 
+func (f *Reader) readObjCClassRefs(secName, label string) (map[uint64]*objc.Class, error) {
 	clsRefs := make(map[uint64]*objc.Class)
-
+	ptrSize := f.PointerSize()
 	for _, s := range f.SegmentNames() {
-		if strings.HasPrefix(s, "__DATA") {
-			if sec := f.Section(s, "__objc_superrefs"); sec != nil { // External references to super classes
-				classPtrs, err := f.readSectionPointers(sec)
-				if err != nil {
-					return nil, err
-				}
-				for idx, ptr := range classPtrs {
-					ptr = f.ConvertPointer(ptr)
-					if c, ok := f.GetObjC(ptr); ok {
-						clsRefs[sec.Addr+uint64(idx*sizeOfInt64)] = c.(*objc.Class)
-					} else {
-						if cls, err := f.GetObjCClass(ptr); err != nil {
-							if f.HasFixups() {
-								if bindName, bindErr := f.GetBindName(ptr); bindErr == nil {
-									clsRefs[sec.Addr+uint64(idx*sizeOfInt64)] = &objc.Class{
-										Name: strings.TrimPrefix(bindName, "_OBJC_CLASS_$_"),
-									}
-								} else {
-									return nil, fmt.Errorf(
-										"failed to read objc_class_t at superref ptr: %#x; %w",
-										ptr, errors.Join(err, bindErr))
-								}
-							}
-						} else {
-							clsRefs[sec.Addr+uint64(idx*sizeOfInt64)] = cls
-							f.PutObjC(ptr, cls)
-						}
-					}
-				}
+		if !strings.HasPrefix(s, "__DATA") {
+			continue
+		}
+		sec := f.Section(s, secName)
+		if sec == nil {
+			continue
+		}
+		classPtrs, err := f.readSectionPointers(sec)
+		if err != nil {
+			return nil, err
+		}
+		for idx, rawPtr := range classPtrs {
+			slotAddr := sec.Addr + uint64(idx)*ptrSize
+			cls, ok, err := f.readObjCClassRefEntry(slotAddr, rawPtr, label)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				clsRefs[slotAddr] = cls
 			}
 		}
 	}
 	return clsRefs, nil
+}
+
+func (f *Reader) readObjCClassRefEntry(
+	slotAddr, rawPtr uint64, label string,
+) (*objc.Class, bool, error) {
+	addr := f.ResolveSlotPointer(slotAddr, rawPtr)
+	if c, ok := f.GetObjC(addr); ok {
+		return c.(*objc.Class), true, nil
+	}
+	cls, err := f.GetObjCClass(addr)
+	if err == nil {
+		f.PutObjC(addr, cls)
+		return cls, true, nil
+	}
+	if !f.HasFixups() {
+		return nil, false, nil
+	}
+	bindName, bindErr := f.GetBindNameAt(slotAddr, rawPtr)
+	if bindErr != nil {
+		return nil, false, fmt.Errorf(
+			"failed to read objc_class_t at %s ptr: %#x; %w",
+			label, rawPtr, errors.Join(err, bindErr))
+	}
+	return &objc.Class{Name: trimObjCClassBindPrefix(bindName)}, true, nil
 }
 
 // GetObjCProtoReferences maps each protocol-reference slot to its protocol.
