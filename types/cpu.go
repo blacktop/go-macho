@@ -225,6 +225,29 @@ const (
 	CpuSubtypeAny = -1
 )
 
+// The same subtype values have different meanings on i386 and x86_64.
+var cpuSubtypeI386Strings = []IntName{
+	{uint32(CPUSubtypeI386All), "i386"},
+	{uint32(CPUSubtypeI386486), "i486"},
+	{uint32(CPUSubtypeI386486SX), "i486SX"},
+	{uint32(CPUSubtypeI386Pent), "Pentium"},
+	{uint32(CPUSubtypeI386PentPro), "Pentium Pro"},
+	{uint32(CPUSubtypeI386PentIIM3), "Pentium II M3"},
+	{uint32(CPUSubtypeI386PentIIM5), "Pentium II M5"},
+	{uint32(CPUSubtypeI386Celeron), "Celeron"},
+	{uint32(CPUSubtypeI386CeleronMobile), "Mobile Celeron"},
+	{uint32(CPUSubtypeI386Pentium3), "Pentium III"},
+	{uint32(CPUSubtypeI386Pentium3M), "Pentium III M"},
+	{uint32(CPUSubtypeI386Pentium3Xeon), "Pentium III Xeon"},
+	{uint32(CPUSubtypeI386PentiumM), "Pentium M"},
+	{uint32(CPUSubtypeI386Pentium4), "Pentium 4"},
+	{uint32(CPUSubtypeI386Pentium4M), "Pentium 4 M"},
+	{uint32(CPUSubtypeI386Itanium), "Itanium"},
+	{uint32(CPUSubtypeI386Itanium2), "Itanium 2"},
+	{uint32(CPUSubtypeI386Xeon), "Xeon"},
+	{uint32(CPUSubtypeI386XeonMP), "Xeon MP"},
+}
+
 var cpuSubtypeX86Strings = []IntName{
 	// {uint32(CPUSubtypeX86All), "x86"},
 	{uint32(CPUSubtypeX8664All), "x86_64"},
@@ -300,7 +323,7 @@ func (st CPUSubtype) Capabilities(cpu CPU) string {
 func (st CPUSubtype) String(cpu CPU) string {
 	switch cpu {
 	case CPUI386:
-		fallthrough
+		return StringName(uint32(st&CpuSubtypeMask), cpuSubtypeI386Strings, false)
 	case CPUAmd64:
 		return StringName(uint32(st&CpuSubtypeMask), cpuSubtypeX86Strings, false)
 	case CPUArm:
@@ -316,7 +339,7 @@ func (st CPUSubtype) String(cpu CPU) string {
 func (st CPUSubtype) GoString(cpu CPU) string {
 	switch cpu {
 	case CPUI386:
-		fallthrough
+		return StringName(uint32(st&CpuSubtypeMask), cpuSubtypeI386Strings, true)
 	case CPUAmd64:
 		return StringName(uint32(st&CpuSubtypeMask), cpuSubtypeX86Strings, true)
 	case CPUArm:

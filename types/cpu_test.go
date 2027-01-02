@@ -2,6 +2,29 @@ package types
 
 import "testing"
 
+func TestX86SubtypeNames(t *testing.T) {
+	for _, tc := range []struct {
+		cpu  CPU
+		sub  CPUSubtype
+		want string
+	}{
+		{CPUI386, 3, "i386"},
+		{CPUAmd64, 3, "x86_64"},
+		{CPUI386, 4, "i486"},
+		{CPUAmd64, 4, "x86 Arch1"},
+		{CPUI386, 8, "Pentium III"},
+		{CPUAmd64, 8, "x86_64 (Haswell)"},
+		{CPUI386, 0x80000084, "i486SX"},
+	} {
+		if got := tc.sub.String(tc.cpu); got != tc.want {
+			t.Errorf("%s subtype %#x = %q, want %q", tc.cpu, tc.sub, got, tc.want)
+		}
+		if got := tc.sub.GoString(tc.cpu); got != "macho."+tc.want {
+			t.Errorf("%s subtype %#x GoString = %q, want %q", tc.cpu, tc.sub, got, "macho."+tc.want)
+		}
+	}
+}
+
 func TestArm64SubtypeTaxonomy(t *testing.T) {
 	if CPUSubtypeArm64X1 != 3 || CPUSubtypeArm64EX1 != 12 || CPUSubtypeArm64Max != 20 {
 		t.Fatal("ARM64 subtype constants differ from the supplied header")
